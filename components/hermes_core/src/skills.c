@@ -114,3 +114,52 @@ int hl_skills_load(const hl_platform_t *p, const char *dir, const char *name,
     buf[len] = 0;
     return (int)len;
 }
+
+int hl_skills_sync(const hl_platform_t *plat, const char *base_url,
+                   const char *auth_bearer, const char *skills_dir,
+                   char *scratch, size_t scratch_cap)
+{
+    if (!plat || !plat->http_get || !plat->fs_write || !base_url || !base_url[0] ||
+        !skills_dir || !skills_dir[0] || !scratch || scratch_cap < 64)
+        return -1;
+
+    size_t blen = strlen(base_url);
+    const char *sep = (blen && base_url[blen - 1] == '/') ? "" : "/";
+    char url[512];
+    snprintf(url, sizeof url, "%s%sindex.json", base_url, sep);
+
+    size_t len = 0;
+    int st = plat->http_get(url, auth_bearer, scratch, scratch_cap - 1, &len);
+    if (st != 200)
+        return -1;
+    scratch[len] = 0;
+
+    char arena[2048];
+    jval_t *root = hl_json_parse(arena, sizeof arena, scratch, NULL);
+    jval_t *skills = root ? hl_jobj_get(root, "skills") : NULL;
+    if (!skills || skills->type != J_ARR)
+        return -2;
+
+    int n = hl_jarr_len(skills), ok = 0;
+    for (int i = 0; i < n; i++) {
+        jval_t *e = hl_jarr_get(skills, i);
+        jval_t *nm = hl_jobj_get(e, "name");
+        jval_t *fl = hl_jobj_get(e, "file");
+        if (!nm || !fl || nm->type != J_STR || fl->type != J_STR ||
+            !nm->str[0] || nm->str[0] == '.' || strchr(nm->str, '/') ||
+            strchr(nm->str, '\\') || strstr(nm->str, "..") ||
+            !fl->str[0] || strstr(fl->str, ".."))
+            continue;
+        snprintf(url, sizeof url, "%s%s%s", base_url, sep, fl->str);
+        len = 0;
+        st = plat->http_get(url, auth_bearer, scratch, scratch_cap - 1, &len);
+        if (st != 200 || len == 0)
+            continue;
+        scratch[len] = 0;
+        char path[512];
+        snprintf(path, sizeof path, "%s/%s.md", skills_dir, nm->str);
+        if (plat->fs_write(path, scratch, len) == 0)
+            ok++;
+    }
+    return ok;
+}

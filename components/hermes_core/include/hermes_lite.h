@@ -59,6 +59,20 @@ typedef struct hl_platform {
     void (*log)(int level, const char *msg);
 } hl_platform_t;
 
+typedef struct hl_hooks {
+    /* Optional abort poll: return nonzero to cancel the current turn. */
+    int  (*should_abort)(void *ud);
+    /* Optional pre-tool hook: return nonzero to block execution (error fed back to LLM). */
+    int  (*on_tool_start)(void *ud, const char *name, const char *args_json);
+    /* Optional post-tool hook with return code, output, and elapsed ms. */
+    void (*on_tool_end)(void *ud, const char *name, int rc, const char *result,
+                        unsigned long elapsed_ms);
+    /* Optional token usage callback when upstream reports "usage". */
+    void (*on_usage)(void *ud, int prompt_tokens, int completion_tokens,
+                     int total_tokens);
+    void *ud;
+} hl_hooks_t;
+
 typedef struct hl_config {
     const char *api_url;        /* "https://host/v1/chat/completions" */
     const char *api_key;        /* bearer token */
@@ -70,6 +84,10 @@ typedef struct hl_config {
                                    outlive the agent (not copied). */
     size_t max_ctx_chars;       /* per-request message char budget; 0 = 16000 */
     int    max_tool_iters;      /* tool rounds per turn; 0 = 6 */
+    int    max_tokens;          /* optional; >0 emits "max_tokens" */
+    int    has_temperature;     /* nonzero to emit "temperature" */
+    double temperature;         /* sampling temperature when has_temperature != 0 */
+    const hl_hooks_t *hooks;    /* optional lifecycle hooks; borrowed */
     size_t buf_req;             /* request build buffer; 0 = 64KB */
     size_t buf_resp;            /* HTTP response buffer; 0 = 64KB */
     size_t buf_arena;           /* JSON parse arena; 0 = 64KB */
@@ -94,6 +112,23 @@ typedef struct hl_agent hl_agent_t;
 hl_agent_t *hl_agent_new(const hl_config_t *cfg, const hl_platform_t *plat,
                          const hl_tool_t *tools, size_t n_tools);
 void hl_agent_free(hl_agent_t *a);
+
+/* Update runtime configuration without reallocating buffers. If history_path
+ * changes, reloads the new session's history; otherwise preserves current
+ * in-memory conversation. Buffer sizes (buf_*) are ignored. 0 on success. */
+int hl_agent_set_config(hl_agent_t *a, const hl_config_t *cfg);
+
+/* Clear in-memory conversation history and wipe history_path (if set).
+ * 0 on success, -1 on error. */
+int hl_agent_reset(hl_agent_t *a);
+
+/* OTA skill sync: GET <base_url>/index.json -> {"skills":[{"name","file"}]},
+ * then fetch each skill into skills_dir/<name>.md.
+ * Returns number of synced skills (>= 0), or -1 on transport/unsupported,
+ * -2 on invalid index.json. */
+int hl_skills_sync(const hl_platform_t *plat, const char *base_url,
+                   const char *auth_bearer, const char *skills_dir,
+                   char *scratch, size_t scratch_cap);
 
 /* One user turn. Runs the tool loop until a final assistant message.
  * reply receives the final text (NUL-terminated). 0 on success, -1 on error. */

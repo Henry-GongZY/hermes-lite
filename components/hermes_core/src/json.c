@@ -443,46 +443,44 @@ void hl_sb_printf(sbuf_t *sb, const char *fmt, ...)
     sb->len += (size_t)n;
 }
 
+void hl_sb_json_str(sbuf_t *sb, const char *s)
+{
+    if (!s)
+        s = "";
+    hl_sb_putc(sb, '"');
+    for (const unsigned char *p = (const unsigned char *)s; *p && !sb->err; p++) {
+        switch (*p) {
+        case '"':  hl_sb_puts(sb, "\\\""); break;
+        case '\\': hl_sb_puts(sb, "\\\\"); break;
+        case '\n': hl_sb_puts(sb, "\\n");  break;
+        case '\r': hl_sb_puts(sb, "\\r");  break;
+        case '\t': hl_sb_puts(sb, "\\t");  break;
+        case '\b': hl_sb_puts(sb, "\\b");  break;
+        case '\f': hl_sb_puts(sb, "\\f");  break;
+        default:
+            if (*p < 0x20)
+                hl_sb_printf(sb, "\\u%04x", *p);
+            else
+                hl_sb_putc(sb, (char)*p); /* raw UTF-8 passthrough */
+        }
+    }
+    hl_sb_putc(sb, '"');
+}
+
 char *hl_json_quote_dyn(const char *s)
 {
+    if (!s)
+        s = "";
     size_t cap = strlen(s) * 6 + 3;
     char *out = malloc(cap);
     if (!out)
         return NULL;
     sbuf_t sb;
     hl_sb_init(&sb, out, cap);
-    hl_sb_putc(&sb, '"');
-    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
-        switch (*p) {
-        case '"':  hl_sb_puts(&sb, "\\\""); break;
-        case '\\': hl_sb_puts(&sb, "\\\\"); break;
-        case '\n': hl_sb_puts(&sb, "\\n");  break;
-        case '\r': hl_sb_puts(&sb, "\\r");  break;
-        case '\t': hl_sb_puts(&sb, "\\t");  break;
-        case '\b': hl_sb_puts(&sb, "\\b");  break;
-        case '\f': hl_sb_puts(&sb, "\\f");  break;
-        default:
-            if (*p < 0x20)
-                hl_sb_printf(&sb, "\\u%04x", *p);
-            else
-                hl_sb_putc(&sb, (char)*p); /* raw UTF-8 passthrough */
-        }
-    }
-    hl_sb_putc(&sb, '"');
+    hl_sb_json_str(&sb, s);
     if (sb.err) {
         free(out);
         return NULL;
     }
     return out;
-}
-
-void hl_sb_json_str(sbuf_t *sb, const char *s)
-{
-    char *q = hl_json_quote_dyn(s ? s : "");
-    if (!q) {
-        sb->err = 1;
-        return;
-    }
-    hl_sb_puts(sb, q);
-    free(q);
 }

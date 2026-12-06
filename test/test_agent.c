@@ -544,6 +544,7 @@ static void test_stream_budget_truncates(void)
     mock_reset();
     mock_stream_script(
         "{\"choices\":[{\"delta\":{\"content\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}]}\n"
+        "{\"choices\":[{\"delta\":{\"content\":\"NEVER_SEEN\"}}]}\n"
         "[DONE]");
     hl_platform_t p = test_platform();
     hl_config_t cfg = base_cfg();
@@ -557,6 +558,8 @@ static void test_stream_budget_truncates(void)
     CHECK(r == 0, "budget: stream degrades instead of failing");
     CHECK(strstr(reply, "[response truncated: exceeded memory budget]") != NULL,
           "budget: truncation notice in reply");
+    CHECK(strstr(reply, "NEVER_SEEN") == NULL,
+          "budget: stream aborted before subsequent chunk");
     CHECK(frag_calls == 0, "budget: over-budget fragment not delivered");
     /* the assistant history message holds only the partial content (here:
      * nothing survived the budget, so an empty content string) */
@@ -616,6 +619,218 @@ static void test_history_compact(void)
           "compact: summary opener present");
 }
 
+static void test_history_compact_in_memory(void)
+{
+    mock_reset();
+    hl_platform_t p = test_platform();
+    hl_config_t cfg = base_cfg();
+    static char hpath[512];
+    snprintf(hpath, sizeof hpath, "%s/compact_mem.jsonl", s_tmpdir);
+    cfg.history_path = hpath;
+    cfg.buf_hist = 1200;     /* compact triggers past 900 bytes */
+    cfg.max_ctx_chars = 1600; /* keep_chars = 600, prompt budget = 1600 */
+
+    hl_agent_t *a = hl_agent_new(&cfg, &p, NULL, 0);
+    char big[351];
+    memset(big, 'y', sizeof big - 1);
+    big[sizeof big - 1] = 0;
+    char reply[64];
+    for (int i = 0; i < 3; i++) {
+        char msg[400];
+        snprintf(msg, sizeof msg, "CMEM%d %s", i, big);
+        mock_script(resp_reply("ok"));
+        hl_agent_chat(a, msg, reply, sizeof reply);
+    }
+    mock_script(resp_reply("after compact"));
+    int rc = hl_agent_chat(a, "AFTER_COMPACT", reply, sizeof reply);
+    CHECK(rc == 0, "compact_mem: post-compact turn ok");
+    CHECK(strstr(captured_req[n_captured - 1], "[Earlier conversation summary]") &&
+              strstr(captured_req[n_captured - 1], "summary text"),
+          "compact_mem: summary synced into in-memory list");
+    CHECK(strstr(captured_req[n_captured - 1], "CMEM0") == NULL,
+          "compact_mem: dropped turn absent from memory");
+    hl_agent_free(a);
+}
+
+static void test_history_reload_small_arena(void)
+{
+    mock_reset();
+    hl_platform_t p = test_platform();
+    hl_config_t cfg = base_cfg();
+    static char hpath[512];
+    snprintf(hpath, sizeof hpath, "%s/small_arena.jsonl", s_tmpdir);
+    cfg.history_path = hpath;
+    cfg.buf_arena = 1024;
+    cfg.buf_hist = 16384;
+    cfg.max_ctx_chars = 16000;
+
+    hl_agent_t *a = hl_agent_new(&cfg, &p, NULL, 0);
+    char pad[300];
+    memset(pad, 'p', sizeof pad - 1);
+    pad[sizeof pad - 1] = 0;
+    char reply[64];
+    for (int i = 0; i < 8; i++) {
+        char msg[360];
+        snprintf(msg, sizeof msg, "RELOAD_%d %s", i, pad);
+        mock_script(resp_reply("ok"));
+        hl_agent_chat(a, msg, reply, sizeof reply);
+    }
+    hl_agent_free(a);
+
+    mock_reset();
+    mock_script(resp_reply("done"));
+    hl_agent_t *b = hl_agent_new(&cfg, &p, NULL, 0);
+    int r = hl_agent_chat(b, "check reload", reply, sizeof reply);
+    CHECK(r == 0, "small_arena: reload chat ok");
+    CHECK(strstr(captured_req[0], "RELOAD_7") != NULL,
+          "small_arena: latest history line survived arena reuse");
+    hl_agent_free(b);
+}
+
+static int hk_block_boom, hk_end_calls, hk_abort_flag;
+static int hk_prompt_tok, hk_comp_tok, hk_total_tok;
+static char hk_last_out[64];
+
+static int hk_should_abort(void *ud) { (void)ud; return hk_abort_flag; }
+static int hk_on_tool_start(void *ud, const char *name, const char *args)
+{
+    (void)ud; (void)args;
+    return (hk_block_boom && !strcmp(name, "boom")) ? 1 : 0;
+}
+static void hk_on_tool_end(void *ud, const char *name, int rc, const char *res,
+                           unsigned long ms)
+{
+    (void)ud; (void)name; (void)rc; (void)ms;
+    hk_end_calls++;
+    snprintf(hk_last_out, sizeof hk_last_out, "%s", res);
+}
+static void hk_on_usage(void *ud, int pt, int ct, int tt)
+{
+    (void)ud;
+    hk_prompt_tok = pt;
+    hk_comp_tok = ct;
+    hk_total_tok = tt;
+}
+
+static void test_hooks_and_params(void)
+{
+    mock_reset();
+    hk_block_boom = 1; hk_end_calls = 0; hk_abort_flag = 0;
+    hk_prompt_tok = hk_comp_tok = hk_total_tok = 0;
+    hk_last_out[0] = 0;
+
+    hl_hooks_t hooks = {
+        .should_abort = hk_should_abort,
+        .on_tool_start = hk_on_tool_start,
+        .on_tool_end = hk_on_tool_end,
+        .on_usage = hk_on_usage,
+    };
+    hl_platform_t p = test_platform();
+    hl_config_t cfg = base_cfg();
+    cfg.max_tokens = 128;
+    cfg.has_temperature = 1;
+    cfg.temperature = 0.25;
+    cfg.hooks = &hooks;
+
+    hl_tool_t tools[] = {
+        { .name = "boom", .description = "", .parameters_json = "{}", .fn = tool_boom },
+    };
+    mock_script(resp_tool_call("c_b", "boom", "{}"));
+    mock_script("{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"}}],"
+                "\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}");
+
+    hl_agent_t *a = hl_agent_new(&cfg, &p, tools, 1);
+    char reply[128];
+    int r = hl_agent_chat(a, "try boom", reply, sizeof reply);
+    CHECK(r == 0, "hooks: chat ok");
+    CHECK(strstr(captured_req[0], "\"max_tokens\":128") != NULL, "params: max_tokens");
+    CHECK(strstr(captured_req[0], "\"temperature\":0.25") != NULL, "params: temperature");
+    CHECK(strstr(captured_req[1], "blocked by policy") != NULL, "hooks: tool blocked");
+    CHECK(hk_end_calls == 1, "hooks: on_tool_end called");
+    CHECK(hk_prompt_tok == 10 && hk_comp_tok == 5 && hk_total_tok == 15,
+          "hooks: on_usage reported");
+
+    hk_abort_flag = 1;
+    r = hl_agent_chat(a, "abort me", reply, sizeof reply);
+    CHECK(r < 0 && !strcmp(reply, "aborted"), "hooks: should_abort");
+    hl_agent_free(a);
+}
+
+static void test_set_config_and_reset(void)
+{
+    mock_reset();
+    hl_platform_t p = test_platform();
+    hl_config_t cfg = base_cfg();
+    static char h1[512], h2[512];
+    snprintf(h1, sizeof h1, "%s/s1.jsonl", s_tmpdir);
+    snprintf(h2, sizeof h2, "%s/s2.jsonl", s_tmpdir);
+    cfg.history_path = h1;
+
+    hl_agent_t *a = hl_agent_new(&cfg, &p, NULL, 0);
+    char reply[64];
+    mock_script(resp_reply("r1"));
+    hl_agent_chat(a, "IN_S1", reply, sizeof reply);
+
+    cfg.model = "new-model";
+    CHECK(hl_agent_set_config(a, &cfg) == 0, "set_config: same session ok");
+    mock_script(resp_reply("r2"));
+    hl_agent_chat(a, "SECOND_S1", reply, sizeof reply);
+    CHECK(strstr(captured_req[1], "\"model\":\"new-model\"") != NULL,
+          "set_config: model updated");
+    CHECK(strstr(captured_req[1], "IN_S1") != NULL,
+          "set_config: history preserved");
+
+    cfg.history_path = h2;
+    CHECK(hl_agent_set_config(a, &cfg) == 0, "set_config: switch session ok");
+    mock_script(resp_reply("r3"));
+    hl_agent_chat(a, "IN_S2", reply, sizeof reply);
+    CHECK(strstr(captured_req[2], "IN_S1") == NULL,
+          "set_config: new session isolated");
+
+    CHECK(hl_agent_reset(a) == 0, "reset: ok");
+    mock_script(resp_reply("r4"));
+    hl_agent_chat(a, "AFTER_RESET", reply, sizeof reply);
+    CHECK(strstr(captured_req[3], "IN_S2") == NULL,
+          "reset: cleared history");
+    hl_agent_free(a);
+}
+
+static int mock_http_get_skills(const char *url, const char *auth,
+                                char *resp, size_t cap, size_t *rl)
+{
+    (void)auth;
+    if (strstr(url, "index.json")) {
+        snprintf(resp, cap,
+                 "{\"skills\":[{\"name\":\"synced\",\"file\":\"synced.md\"},"
+                 "{\"name\":\"../evil\",\"file\":\"evil.md\"}]}");
+        *rl = strlen(resp);
+        return 200;
+    }
+    if (strstr(url, "synced.md")) {
+        snprintf(resp, cap, "---\nname: synced\ndescription: ok\n---\nBody");
+        *rl = strlen(resp);
+        return 200;
+    }
+    return 404;
+}
+
+static void test_skills_sync(void)
+{
+    hl_platform_t p = test_platform();
+    p.http_get = mock_http_get_skills;
+    char sdir[512], scratch[1024];
+    snprintf(sdir, sizeof sdir, "%s/sync_skills", s_tmpdir);
+    assert(mkdir(sdir, 0755) == 0 || errno == EEXIST);
+    int n = hl_skills_sync(&p, "https://hub.example/skills", "", sdir,
+                           scratch, sizeof scratch);
+    CHECK(n == 1, "skills_sync: synced 1 valid skill and skipped traversal");
+    char fpath[600], buf[256];
+    snprintf(fpath, sizeof fpath, "%s/synced.md", sdir);
+    size_t len = 0;
+    CHECK(p.fs_read(fpath, buf, sizeof buf - 1, &len) == 0 && len > 0,
+          "skills_sync: file written");
+}
+
 int main(void)
 {
     make_tmpdir();
@@ -633,6 +848,11 @@ int main(void)
     test_stream_fallback();
     test_stream_budget_truncates();
     test_history_compact();
+    test_history_compact_in_memory();
+    test_history_reload_small_arena();
+    test_hooks_and_params();
+    test_set_config_and_reset();
+    test_skills_sync();
     test_http_retry();
     test_no_retry_on_overflow();
     if (fails) {

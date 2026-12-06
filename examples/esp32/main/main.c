@@ -26,9 +26,14 @@
  *
  * Serial commands:
  *   wifi <ssid> <password>   provision + connect (stored in NVS)
+ *   key <api-key>            override API key (persisted in NVS)
+ *   url <endpoint>           override endpoint URL (persisted in NVS)
+ *   model <name>             override model name (persisted in NVS)
+ *   sync [base-url]          OTA skill sync from <base-url>/index.json
  *   skills                   list skill files on SPIFFS
  *   sessions                 list session history files
  *   session <name>           switch to another session (restarts the agent)
+ *   reload                   reload agent config/skills without wiping history
  *   reset                    wipe the CURRENT session and restart the agent
  *   free                     show heap usage
  *   anything else            goes to the agent */
@@ -208,6 +213,23 @@ static jval_t *jnum(jval_t *v, const char *k)
     return (x && x->type == J_NUM) ? x : NULL;
 }
 
+static int gpio_pin_usable(int p, int for_output, char *out, size_t cap)
+{
+    if (p < 0 || p > 39) {
+        snprintf(out, cap, "error: pin %d out of range (0-39)", p);
+        return 0;
+    }
+    if (p >= 6 && p <= 17) {
+        snprintf(out, cap, "error: pin %d not usable (flash/PSRAM/SPI pins 6-17)", p);
+        return 0;
+    }
+    if (for_output && p >= 34 && p <= 39) {
+        snprintf(out, cap, "error: pin %d is input-only (GPIO34-39)", p);
+        return 0;
+    }
+    return 1;
+}
+
 static int tool_gpio_write(void *ud, const char *args, char *out, size_t cap)
 {
     (void)ud;
@@ -220,10 +242,8 @@ static int tool_gpio_write(void *ud, const char *args, char *out, size_t cap)
         return 1;
     }
     int p = (int)pin->num;
-    if (p < 0 || p > 39 || p == 6 || (p >= 11 && p <= 17)) {
-        snprintf(out, cap, "error: pin %d not usable (flash/PSRAM pins)", p);
+    if (!gpio_pin_usable(p, 1, out, cap))
         return 1;
-    }
     gpio_reset_pin(p);
     gpio_set_direction(p, GPIO_MODE_OUTPUT);
     gpio_set_level(p, lvl->num != 0);
@@ -242,10 +262,8 @@ static int tool_gpio_read(void *ud, const char *args, char *out, size_t cap)
         return 1;
     }
     int p = (int)pin->num;
-    if (p < 0 || p > 39 || p == 6 || (p >= 11 && p <= 17)) {
-        snprintf(out, cap, "error: pin %d not usable", p);
+    if (!gpio_pin_usable(p, 0, out, cap))
         return 1;
-    }
     gpio_config_t gc = {
         .pin_bit_mask = 1ULL << p,
         .mode = GPIO_MODE_INPUT,
@@ -292,10 +310,8 @@ static int tool_pwm_write(void *ud, const char *args, char *out, size_t cap)
         return 1;
     }
     int p = (int)pin->num;
-    if (p < 0 || p > 39 || p == 6 || (p >= 11 && p <= 17)) {
-        snprintf(out, cap, "error: pin %d not usable (flash/PSRAM pins)", p);
+    if (!gpio_pin_usable(p, 1, out, cap))
         return 1;
-    }
     int d = (int)duty->num;
     if (d < 0 || d > 1023) {
         snprintf(out, cap, "error: duty must be 0-1023");
@@ -478,60 +494,6 @@ static void on_fragment(void *ud, const char *frag)
     fflush(stdout);
 }
 
-/* OTA skill sync: GET <base>/index.json -> {"skills":[{"name","file"}]}
- * then GET <base>/<file> for each entry, saved as <skills_dir>/<name>.md */
-static void do_sync(const hl_platform_t *plat, const char *base, const char *skills_dir)
-{
-    if (!plat->http_get) {
-        printf("[app] sync: http_get not supported by this platform\n");
-        return;
-    }
-    static char idx_buf[4096];
-    static char url[512];
-    size_t blen = strlen(base);
-    snprintf(url, sizeof url, "%s%sindex.json", base, blen && base[blen - 1] == '/' ? "" : "/");
-    size_t len = 0;
-    int st = plat->http_get(url, "", idx_buf, sizeof idx_buf - 1, &len);
-    if (st != 200) {
-        printf("[app] sync: index fetch failed (http %d)\n", st);
-        return;
-    }
-    idx_buf[len] = 0;
-
-    char arena[2048];
-    jval_t *root = hl_json_parse(arena, sizeof arena, idx_buf, NULL);
-    jval_t *skills = root ? hl_jobj_get(root, "skills") : NULL;
-    if (!skills || skills->type != J_ARR) {
-        printf("[app] sync: bad index.json\n");
-        return;
-    }
-    int n = hl_jarr_len(skills), ok = 0;
-    for (int i = 0; i < n; i++) {
-        jval_t *e = hl_jarr_get(skills, i);
-        jval_t *nm = hl_jobj_get(e, "name");
-        jval_t *fl = hl_jobj_get(e, "file");
-        if (!nm || !fl || nm->type != J_STR || fl->type != J_STR ||
-            !nm->str[0] || strchr(nm->str, '/') || nm->str[0] == '.')
-            continue;
-        snprintf(url, sizeof url, "%s%s%s", base,
-                 blen && base[blen - 1] == '/' ? "" : "/", fl->str);
-        len = 0;
-        st = plat->http_get(url, "", idx_buf, sizeof idx_buf - 1, &len);
-        if (st != 200 || len == 0) {
-            printf("[app] sync: %s failed (http %d)\n", nm->str, st);
-            continue;
-        }
-        idx_buf[len] = 0;
-        char path[300];
-        snprintf(path, sizeof path, "%s/%s.md", skills_dir, nm->str);
-        if (plat->fs_write(path, idx_buf, len) == 0) {
-            printf("[app] synced skill '%s' (%zu bytes)\n", nm->str, len);
-            ok++;
-        }
-    }
-    printf("[app] sync done: %d/%d skills\n", ok, n);
-}
-
 static int skills_file_cb(void *ud, const char *name)
 {
     if (name[0] != '.')
@@ -605,13 +567,13 @@ void app_main(void)
 
     hl_tool_t tools[] = {
         { .name = "gpio_write",
-          .description = "Set an output GPIO level. Args: pin (0-39, not 6/11-17), level (0/1).",
+          .description = "Set an output GPIO level. Args: pin (0-33, not 6-17; 34-39 input-only), level (0/1).",
           .parameters_json =
               "{\"type\":\"object\",\"properties\":{\"pin\":{\"type\":\"integer\"},"
               "\"level\":{\"type\":\"integer\"}},\"required\":[\"pin\",\"level\"]}",
           .fn = tool_gpio_write },
         { .name = "gpio_read",
-          .description = "Read a GPIO as input (pull-up enabled). Args: pin.",
+          .description = "Read a GPIO as input (pull-up enabled). Args: pin (0-39, not 6-17).",
           .parameters_json =
               "{\"type\":\"object\",\"properties\":{\"pin\":{\"type\":\"integer\"}},"
               "\"required\":[\"pin\"]}",
@@ -628,7 +590,7 @@ void app_main(void)
           .fn = tool_sys_info },
         { .name = "pwm_write",
           .description = "Write a PWM duty cycle to a pin via LEDC timer0/channel0 "
-                         "(5 kHz, 10-bit). Args: pin (0-39, not 6/11-17), duty (0-1023).",
+                         "(5 kHz, 10-bit). Args: pin (0-33, not 6-17; 34-39 input-only), duty (0-1023).",
           .parameters_json =
               "{\"type\":\"object\",\"properties\":{\"pin\":{\"type\":\"integer\"},"
               "\"duty\":{\"type\":\"integer\"}},\"required\":[\"pin\",\"duty\"]}",
@@ -660,8 +622,8 @@ void app_main(void)
     }
 
     printf("commands: 'wifi <ssid> <pass>' | 'key <api-key>' | 'url <endpoint>' | "
-           "'model <name>' | 'skills' | 'sessions' | 'session <name>' | "
-           "'reset' | 'free'\n");
+           "'model <name>' | 'sync [url]' | 'skills' | 'sessions' | "
+           "'session <name>' | 'reload' | 'reset' | 'free'\n");
     char line[512];
     for (;;) {
         printf("\nhermes> ");
@@ -697,7 +659,8 @@ void app_main(void)
             static char masked[32];
             mask_secret(key, masked, sizeof masked);
             cfg.api_key = s_key;
-            printf("[app] api key set (%s); 'reset' to apply\n", masked);
+            hl_agent_set_config(agent, &cfg);
+            printf("[app] api key set (%s) and applied\n", masked);
         } else if (!strncmp(line, "url ", 4)) {
             static char s_url[512];
             const char *u = line + 4;
@@ -706,7 +669,8 @@ void app_main(void)
             cfg_save_str("apiurl", u);
             snprintf(s_url, sizeof s_url, "%s", u);
             cfg.api_url = s_url;
-            printf("[app] endpoint set: %s; 'reset' to apply\n", u);
+            hl_agent_set_config(agent, &cfg);
+            printf("[app] endpoint set and applied: %s\n", u);
         } else if (!strncmp(line, "model ", 6)) {
             static char s_model[512];
             const char *m = line + 6;
@@ -715,7 +679,8 @@ void app_main(void)
             cfg_save_str("model", m);
             snprintf(s_model, sizeof s_model, "%s", m);
             cfg.model = s_model;
-            printf("[app] model set: %s; 'reset' to apply\n", m);
+            hl_agent_set_config(agent, &cfg);
+            printf("[app] model set and applied: %s\n", m);
         } else if (!strncmp(line, "sync", 4) &&
                    (line[4] == ' ' || line[4] == '\0')) {
             static char s_sync_url[512];
@@ -732,7 +697,13 @@ void app_main(void)
                 printf("[app] no sync url saved; use 'sync <base-url>'\n");
                 continue;
             }
-            do_sync(hl_platform_esp32(), s_sync_url, SKILLS_DIR);
+            static char s_sync_scratch[4096];
+            int r = hl_skills_sync(hl_platform_esp32(), s_sync_url, "", SKILLS_DIR,
+                                   s_sync_scratch, sizeof s_sync_scratch);
+            if (r >= 0)
+                printf("[app] sync done: %d skills\n", r);
+            else
+                printf("[app] sync failed (%d)\n", r);
         } else if (!strcmp(line, "skills")) {
             printf("skills in " SKILLS_DIR ":\n");
             hl_platform_esp32()->fs_list(SKILLS_DIR, skills_file_cb, NULL);
@@ -751,18 +722,17 @@ void app_main(void)
             if (!valid_session_name(name)) {
                 printf("usage: session <name> (plain name, no '/', '..' or leading '.')\n");
             } else {
-                hl_agent_free(agent);
                 /* s_session_path (static) keeps the borrowed string alive */
                 cfg.history_path = session_path(name);
-                agent = hl_agent_new(&cfg, hl_platform_esp32(), tools, 8);
+                hl_agent_set_config(agent, &cfg);
                 printf("[app] session '%s' active (%s)\n", name, s_session_path);
             }
+        } else if (!strcmp(line, "reload")) {
+            hl_agent_set_config(agent, &cfg);
+            printf("[app] agent reloaded (history preserved: %s)\n", s_session_path);
         } else if (!strcmp(line, "reset")) {
-            /* wipe the CURRENT session's history file, then rebuild */
-            remove(cfg.history_path);
-            hl_agent_free(agent);
-            agent = hl_agent_new(&cfg, hl_platform_esp32(), tools, 8);
-            printf("[app] agent restarted, history wiped (%s)\n", s_session_path);
+            hl_agent_reset(agent);
+            printf("[app] history wiped (%s)\n", s_session_path);
         } else if (!strcmp(line, "free")) {
             printf("free_heap=%lu min_free=%lu\n",
                    (unsigned long)heap_caps_get_free_size(MALLOC_CAP_8BIT),

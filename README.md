@@ -42,17 +42,20 @@ TI, Zephyr…) is exactly that vtable — the agent loop never changes.
   system prompt; full body loaded on demand via the built-in `read_skill`
   tool (progressive disclosure — a big library costs ~nothing per request)
 - JSONL conversation history with char-budget context trimming and
-  **automatic compaction** (file size stays bounded; flash-wear friendly)
+  **automatic compaction** with LLM-generated summaries (file size stays bounded;
+  flash-wear friendly)
+- Over-the-air skill sync (`sync <base-url>`) from a static `index.json` hub
 - Arena-based JSON parser (no malloc inside the parser; bounded memory)
-- **Test suite**: 5 JSON parser cases + 13 agent-loop cases (tool calls,
+- **Test suite**: 5 JSON parser cases + 21 agent-loop cases (tool calls,
   parallel calls, unknown tools, iteration limits, skills, context trimming,
-  history reload/compaction, streaming) driven by a scripted mock backend
+  history reload/compaction, streaming, budget truncation, retries) driven by a
+  scripted mock backend
 
 ## Host (Linux / macOS)
 
 ```bash
 make && make test
-HL_API_KEY=sk-... ./build/hermes-lite          # exec/time tools, ./skills dir
+HL_API_KEY=sk-... ./build/hermes-lite          # exec/time tools, examples/linux/skills dir
 HL_SKILLS_DIR=path/to/skills HL_API_KEY=... ./build/hermes-lite
 ```
 
@@ -68,10 +71,13 @@ idf.py build && idf.py -p /dev/cu.usbserial-0001 flash
 ./scripts/flash_skills.sh /dev/cu.usbserial-0001
 ```
 
-Serial REPL (115200): `wifi <ssid> <pass>` (persisted to NVS), `skills`,
-`reset` (wipe history), `free`, anything else → the agent. Built-in tools:
-`gpio_write`, `gpio_read`, `adc_read` (ADC1 ch0-7 = GPIO32-39), `sys_info`.
-Replies stream token-by-token over the serial console.
+Serial REPL (115200): `wifi <ssid> <pass>`, `key <api-key>`, `url <endpoint>`,
+`model <name>` (all persisted to NVS), `sync [base-url]`, `skills`, `sessions`,
+`session <name>`, `reload` (keep history), `reset` (wipe current session),
+`free`, anything else → the agent. Built-in tools: `gpio_write`, `gpio_read`,
+`adc_read` (ADC1 ch0-7 = GPIO32-39), `pwm_write`, `i2c_scan` (SDA=21, SCL=22),
+`file_read`, `file_write` (`/spiffs/`), `sys_info`. Replies stream
+token-by-token over the serial console.
 
 ## Zephyr (Tier 2)
 
@@ -125,8 +131,8 @@ the network, which is exactly the thin-client design goal. Device numbers
 - [x] History compaction (bounded file size)
 - [x] Zephyr module + native_sim self-test
 - [ ] Zephyr on real hardware (STM32 / RP2350 / TI CC32xx) end-to-end
-- [ ] TLS session resumption to cut handshake RAM/time
-- [ ] Over-the-air skill sync from a Skills Hub
+- [x] TLS session resumption to cut handshake RAM/time (ESP32)
+- [x] Over-the-air skill sync from a Skills Hub
 
 ## License
 

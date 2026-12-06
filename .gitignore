@@ -9,3 +9,4 @@ hl_log*.txt
 managed_components/
 .vscode/
 .DS_Store
+sessions/

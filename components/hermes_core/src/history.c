@@ -59,16 +59,12 @@ void hl_history_load(hl_agent_t *a)
     a->hist_size = len;
 
     char *p = a->hist_buf;
-    char *arena = a->arena;
-    size_t apos = 0;
     while (p && *p) {
         char *nl = strchr(p, '\n');
         if (nl)
             *nl = 0;
-        size_t used = 0;
-        jval_t *v = hl_json_parse(arena + apos, a->arena_cap - apos, p, &used);
+        jval_t *v = hl_json_parse(a->arena, a->arena_cap, p, NULL);
         if (v) {
-            apos += used;
             jval_t *role = hl_jobj_get(v, "role");
             jval_t *content = hl_jobj_get(v, "content");
             jval_t *tcs = hl_jobj_get(v, "tool_calls");
@@ -156,18 +152,27 @@ static char *summarize_dropped(hl_agent_t *a, hl_msg_t **dropped, int n_dropped)
     if (!q)
         return NULL;
 
-    char *body = malloc(strlen(q) + 1024);
-    if (!body) {
+    char *qm = hl_json_quote_dyn(a->cfg.model ? a->cfg.model : "");
+    if (!qm) {
         free(q);
         return NULL;
     }
-    snprintf(body, strlen(q) + 1024,
-             "{\"model\":\"%s\",\"stream\":false,\"max_tokens\":220,"
+
+    size_t body_cap = strlen(qm) + strlen(q) + 512;
+    char *body = malloc(body_cap);
+    if (!body) {
+        free(qm);
+        free(q);
+        return NULL;
+    }
+    snprintf(body, body_cap,
+             "{\"model\":%s,\"stream\":false,\"max_tokens\":220,"
              "\"messages\":[{\"role\":\"system\",\"content\":"
              "\"Summarize the following conversation excerpt in under 150 words, "
              "preserving key facts, decisions, names, and open questions. "
              "Output only the summary.\"},{\"role\":\"user\",\"content\":%s}]}",
-             a->cfg.model, q);
+             qm, q);
+    free(qm);
     free(q);
 
     char *resp = malloc(4096 + 1);
@@ -235,13 +240,31 @@ void hl_history_compact(hl_agent_t *a, size_t keep_chars)
 
     /* best-effort summary of the dropped tail, written as the thread opener */
     char *summary = start > 0 ? summarize_dropped(a, arr, start) : NULL;
+    hl_msg_t *smsg = NULL;
+    char scontent[1400];
+    if (summary) {
+        snprintf(scontent, sizeof scontent,
+                 "[Earlier conversation summary]\n%s", summary);
+        smsg = calloc(1, sizeof *smsg);
+        if (smsg) {
+            smsg->role = strdup("user");
+            smsg->content = strdup(scontent);
+        }
+        if (!smsg || !smsg->role || !smsg->content) {
+            if (smsg) {
+                free(smsg->role);
+                free(smsg->content);
+                free(smsg);
+                smsg = NULL;
+            }
+            free(summary);
+            summary = NULL;
+        }
+    }
 
     sbuf_t sb;
     hl_sb_init(&sb, a->req, a->req_cap);
-    if (summary) {
-        char scontent[1400];
-        snprintf(scontent, sizeof scontent,
-                 "[Earlier conversation summary]\n%s", summary);
+    if (smsg) {
         hl_sb_puts(&sb, "{\"role\":\"user\",\"content\":");
         hl_sb_json_str(&sb, scontent);
         hl_sb_puts(&sb, "}\n");
@@ -251,6 +274,11 @@ void hl_history_compact(hl_agent_t *a, size_t keep_chars)
         hl_sb_putc(&sb, '\n');
     }
     if (sb.err) {
+        if (smsg) {
+            free(smsg->role);
+            free(smsg->content);
+            free(smsg);
+        }
         free(arr);
         free(summary);
         return;
@@ -264,9 +292,17 @@ void hl_history_compact(hl_agent_t *a, size_t keep_chars)
         free(arr[k]->tool_call_id);
         free(arr[k]);
     }
-    a->head = start < n ? arr[start] : NULL;
-    if (!a->head)
-        a->tail = NULL;
+    hl_msg_t *tail_head = start < n ? arr[start] : NULL;
+    if (smsg) {
+        smsg->next = tail_head;
+        a->head = smsg;
+        if (!tail_head)
+            a->tail = smsg;
+    } else {
+        a->head = tail_head;
+        if (!a->head)
+            a->tail = NULL;
+    }
     free(arr);
     free(summary);
     if (a->plat->fs_write(a->cfg.history_path, sb.buf, sb.len) == 0)

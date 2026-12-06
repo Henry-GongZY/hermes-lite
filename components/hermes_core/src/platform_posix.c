@@ -45,11 +45,13 @@ static int http_post(const char *url, const char *auth_bearer,
     if (!c)
         return -1;
 
-    char auth[512];
-    snprintf(auth, sizeof auth, "Authorization: Bearer %s", auth_bearer);
     struct curl_slist *hdrs = NULL;
     hdrs = curl_slist_append(hdrs, "Content-Type: application/json");
-    hdrs = curl_slist_append(hdrs, auth);
+    if (auth_bearer && auth_bearer[0]) {
+        char auth[512];
+        snprintf(auth, sizeof auth, "Authorization: Bearer %s", auth_bearer);
+        hdrs = curl_slist_append(hdrs, auth);
+    }
 
     curl_easy_setopt(c, CURLOPT_URL, url);
     curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdrs);
@@ -173,11 +175,13 @@ static int http_post_stream(const char *url, const char *auth_bearer,
     CURL *c = curl_easy_init();
     if (!c)
         return -1;
-    char auth[512];
-    snprintf(auth, sizeof auth, "Authorization: Bearer %s", auth_bearer);
     struct curl_slist *hdrs = NULL;
     hdrs = curl_slist_append(hdrs, "Content-Type: application/json");
-    hdrs = curl_slist_append(hdrs, auth);
+    if (auth_bearer && auth_bearer[0]) {
+        char auth[512];
+        snprintf(auth, sizeof auth, "Authorization: Bearer %s", auth_bearer);
+        hdrs = curl_slist_append(hdrs, auth);
+    }
     hdrs = curl_slist_append(hdrs, "Accept: text/event-stream");
 
     curl_easy_setopt(c, CURLOPT_URL, url);
@@ -230,12 +234,15 @@ static int http_get(const char *url, const char *auth_bearer,
     CURL *c = curl_easy_init();
     if (!c)
         return -1;
-    char auth[512];
-    snprintf(auth, sizeof auth, "Authorization: Bearer %s", auth_bearer);
     struct curl_slist *hdrs = NULL;
-    hdrs = curl_slist_append(hdrs, auth);
+    if (auth_bearer && auth_bearer[0]) {
+        char auth[512];
+        snprintf(auth, sizeof auth, "Authorization: Bearer %s", auth_bearer);
+        hdrs = curl_slist_append(hdrs, auth);
+    }
     curl_easy_setopt(c, CURLOPT_URL, url);
-    curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdrs);
+    if (hdrs)
+        curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdrs);
     curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, on_data);
     curl_easy_setopt(c, CURLOPT_WRITEDATA, &rx);
     curl_easy_setopt(c, CURLOPT_TIMEOUT, 60L);

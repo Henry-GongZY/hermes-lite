@@ -198,9 +198,13 @@ static int build_request(hl_agent_t *a, sbuf_t *sb, int stream)
     if (sys.err)
         return -1;
 
-    hl_sb_puts(sb, "{\"model\":\"");
-    hl_sb_puts(sb, a->cfg.model);
-    hl_sb_printf(sb, "\",\"stream\":%s,\"messages\":[", stream ? "true" : "false");
+    hl_sb_puts(sb, "{\"model\":");
+    hl_sb_json_str(sb, a->cfg.model ? a->cfg.model : "");
+    if (a->cfg.max_tokens > 0)
+        hl_sb_printf(sb, ",\"max_tokens\":%d", a->cfg.max_tokens);
+    if (a->cfg.has_temperature)
+        hl_sb_printf(sb, ",\"temperature\":%.2f", a->cfg.temperature);
+    hl_sb_printf(sb, ",\"stream\":%s,\"messages\":[", stream ? "true" : "false");
     hl_sb_puts(sb, "{\"role\":\"system\",\"content\":");
     hl_sb_json_str(sb, sys.buf);
     hl_sb_putc(sb, '}');
@@ -238,8 +242,25 @@ typedef struct {
     const char *id, *name, *args;
 } tc_ref_t;
 
+static void report_usage(hl_agent_t *a, jval_t *root)
+{
+    if (!a->cfg.hooks || !a->cfg.hooks->on_usage || !root)
+        return;
+    jval_t *u = hl_jobj_get(root, "usage");
+    if (!u || u->type != J_OBJ)
+        return;
+    jval_t *pt = hl_jobj_get(u, "prompt_tokens");
+    jval_t *ct = hl_jobj_get(u, "completion_tokens");
+    jval_t *tt = hl_jobj_get(u, "total_tokens");
+    a->cfg.hooks->on_usage(a->cfg.hooks->ud,
+                           (pt && pt->type == J_NUM) ? (int)pt->num : 0,
+                           (ct && ct->type == J_NUM) ? (int)ct->num : 0,
+                           (tt && tt->type == J_NUM) ? (int)tt->num : 0);
+}
+
 static void exec_and_record_tools(hl_agent_t *a, const tc_ref_t *tcs, int n)
 {
+    const hl_hooks_t *hk = a->cfg.hooks;
     for (int i = 0; i < n; i++) {
         const char *tname = tcs[i].name;
         const char *targs = tcs[i].args;
@@ -247,14 +268,25 @@ static void exec_and_record_tools(hl_agent_t *a, const tc_ref_t *tcs, int n)
 
         alog(a, HL_LOG_INFO, "tool %s(%s)", tname, targs);
         a->tool_out[0] = 0;
-        hl_tool_t *t = find_tool(a, tname);
-        int rc = t ? t->fn(t->ud, targs, a->tool_out, a->tool_out_cap) : 2;
-        if (!t)
-            snprintf(a->tool_out, a->tool_out_cap, "error: unknown tool '%s'", tname);
-        else if (rc != 0 && !a->tool_out[0])
-            snprintf(a->tool_out, a->tool_out_cap, "error: tool '%s' failed (%d)",
-                     tname, rc);
+        unsigned long t0 = a->plat->time_ms ? a->plat->time_ms() : 0;
+        int rc;
+        if (hk && hk->on_tool_start && hk->on_tool_start(hk->ud, tname, targs) != 0) {
+            snprintf(a->tool_out, a->tool_out_cap,
+                     "error: tool '%s' blocked by policy", tname);
+            rc = 1;
+        } else {
+            hl_tool_t *t = find_tool(a, tname);
+            rc = t ? t->fn(t->ud, targs, a->tool_out, a->tool_out_cap) : 2;
+            if (!t)
+                snprintf(a->tool_out, a->tool_out_cap, "error: unknown tool '%s'", tname);
+            else if (rc != 0 && !a->tool_out[0])
+                snprintf(a->tool_out, a->tool_out_cap, "error: tool '%s' failed (%d)",
+                         tname, rc);
+        }
         a->tool_out[a->tool_out_cap - 1] = 0;
+        unsigned long elapsed = a->plat->time_ms ? (a->plat->time_ms() - t0) : 0;
+        if (hk && hk->on_tool_end)
+            hk->on_tool_end(hk->ud, tname, rc, a->tool_out, elapsed);
         alog(a, HL_LOG_INFO, "-> %.120s", a->tool_out);
         hl_msg_new(a, "tool", a->tool_out, NULL, tid);
         hl_history_append(a, a->tail);
@@ -320,7 +352,8 @@ typedef struct {
     void *ud;
     size_t budget; /* response byte budget; 0 = unlimited */
     size_t used;
-    int err;       /* set when the budget is exceeded -> graceful truncation */
+    int err;             /* set when the budget is exceeded -> graceful truncation */
+    int aborted_by_hook; /* set when hooks->should_abort returns nonzero */
 } sacc_t;
 
 /* charge n bytes against the stream budget; returns 0 when over budget */
@@ -338,11 +371,17 @@ static int sse_on_line(void *vacc, const char *data)
 {
     sacc_t *s = vacc;
     hl_agent_t *a = s->a;
+    if (a->cfg.hooks && a->cfg.hooks->should_abort &&
+        a->cfg.hooks->should_abort(a->cfg.hooks->ud)) {
+        s->aborted_by_hook = 1;
+        return 1;
+    }
     if (!strcmp(data, "[DONE]"))
         return 0;
     jval_t *v = hl_json_parse(a->arena, a->arena_cap, data, NULL);
     if (!v)
         return 0; /* keepalives, comments, partial junk: ignore */
+    report_usage(a, v);
     jval_t *d0 = hl_jarr_get(hl_jobj_get(v, "choices"), 0);
     jval_t *delta = d0 ? hl_jobj_get(d0, "delta") : NULL;
     if (!delta)
@@ -384,7 +423,7 @@ static int sse_on_line(void *vacc, const char *data)
     }
     if (s->content.err)
         s->err = 1;
-    return 0;
+    return s->err ? 1 : 0;
 }
 
 static void sacc_free(sacc_t *s)
@@ -411,6 +450,11 @@ static int agent_turn(hl_agent_t *a, const char *user_msg, hl_text_fn on_text,
     int iters = a->cfg.max_tool_iters > 0 ? a->cfg.max_tool_iters : HL_DEF_MAX_ITERS;
 
     for (int it = 0; it < iters; it++) {
+        if (a->cfg.hooks && a->cfg.hooks->should_abort &&
+            a->cfg.hooks->should_abort(a->cfg.hooks->ud)) {
+            snprintf(reply, reply_cap, "aborted");
+            return -1;
+        }
         int stream = prefer_stream && a->plat->http_post_stream != NULL;
         sbuf_t sb;
         hl_sb_init(&sb, a->req, a->req_cap);
@@ -450,7 +494,7 @@ static int agent_turn(hl_agent_t *a, const char *user_msg, hl_text_fn on_text,
                                                a->req, sb.len, sse_on_line, &acc,
                                                a->resp, a->resp_cap);
                 int has_data = acc.content.len > 0 || acc.n_slots > 0;
-                int retryable = ((st < 0 && st != -2) || st == 429 ||
+                int retryable = ((st < 0 && st != -2 && st != -3) || st == 429 ||
                                  (st >= 500 && st <= 599)) && !has_data;
                 if (!retryable || attempt >= HL_HTTP_ATTEMPTS - 1)
                     break;
@@ -459,12 +503,17 @@ static int agent_turn(hl_agent_t *a, const char *user_msg, hl_text_fn on_text,
                 if (a->plat->delay_ms)
                     a->plat->delay_ms(500ul << attempt);
             }
-            if (st < 0) {
+            if (acc.aborted_by_hook) {
+                sacc_free(&acc);
+                snprintf(reply, reply_cap, "aborted");
+                return -1;
+            }
+            if (st < 0 && !(st == -3 && acc.err)) {
                 sacc_free(&acc);
                 alog(a, HL_LOG_ERROR, "http stream transport error (%d)", st);
                 return -1;
             }
-            if (st != 200) {
+            if (st != 200 && !(st == -3 && acc.err)) {
                 a->resp[a->resp_cap - 1] = 0;
                 alog(a, HL_LOG_ERROR, "http %d: %.200s", st, a->resp);
                 sacc_free(&acc);
@@ -513,6 +562,7 @@ static int agent_turn(hl_agent_t *a, const char *user_msg, hl_text_fn on_text,
                 alog(a, HL_LOG_ERROR, "response json parse failed");
                 return -1;
             }
+            report_usage(a, root);
             jval_t *c0 = hl_jarr_get(hl_jobj_get(root, "choices"), 0);
             jval_t *msg = c0 ? hl_jobj_get(c0, "message") : NULL;
             if (!msg) {
@@ -626,10 +676,8 @@ hl_agent_t *hl_agent_new(const hl_config_t *cfg, const hl_platform_t *plat,
     return a;
 }
 
-void hl_agent_free(hl_agent_t *a)
+static void free_messages(hl_agent_t *a)
 {
-    if (!a)
-        return;
     hl_msg_t *m = a->head;
     while (m) {
         hl_msg_t *next = m->next;
@@ -640,6 +688,43 @@ void hl_agent_free(hl_agent_t *a)
         free(m);
         m = next;
     }
+    a->head = NULL;
+    a->tail = NULL;
+}
+
+int hl_agent_set_config(hl_agent_t *a, const hl_config_t *cfg)
+{
+    if (!a || !cfg)
+        return -1;
+    const char *old_hp = a->cfg.history_path;
+    const char *new_hp = cfg->history_path;
+    int hist_changed = (old_hp != new_hp) &&
+                       (!old_hp || !new_hp || strcmp(old_hp, new_hp) != 0);
+    a->cfg = *cfg;
+    if (hist_changed) {
+        free_messages(a);
+        a->hist_size = 0;
+        hl_history_load(a);
+    }
+    return 0;
+}
+
+int hl_agent_reset(hl_agent_t *a)
+{
+    if (!a)
+        return -1;
+    free_messages(a);
+    a->hist_size = 0;
+    if (a->cfg.history_path && a->plat->fs_write)
+        return a->plat->fs_write(a->cfg.history_path, "", 0);
+    return 0;
+}
+
+void hl_agent_free(hl_agent_t *a)
+{
+    if (!a)
+        return;
+    free_messages(a);
     free(a->tools);
     free(a->req);
     free(a->resp);
