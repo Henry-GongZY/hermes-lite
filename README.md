@@ -106,10 +106,11 @@ brew ARM toolchain. TLS is compiled out of the sample (see prj.conf); enable
 
 ## Memory budget (ESP32)
 
-Agent buffers: 24KB request + 24KB response + 24KB JSON arena + 8KB history +
-8KB skill scratch ≈ 88KB heap, ~109KB free heap reported at runtime alongside
-WiFi. TLS uses the built-in certificate bundle (`CONFIG_HL_TLS_INSECURE=y`
-skips verification — dev only).
+Agent buffers: 16KB request + 16KB response + 16KB JSON arena + 8KB history +
+4KB skill scratch + 4KB tool_out ≈ 64KB heap, ~102KB free heap at boot
+alongside WiFi + HTTP server + background worker (~83KB free / ~63.8KB
+`min_free` during active TLS Keep-Alive turns). TLS uses the built-in
+certificate bundle (`CONFIG_HL_TLS_INSECURE=y` skips verification — dev only).
 
 
 ## Benchmarks (host, macOS, gpt-6.1-terra via the same endpoint, 2026-11-03)

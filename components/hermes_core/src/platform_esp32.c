@@ -23,7 +23,7 @@ typedef struct {
 
 /* ---- SSE streaming (line-buffered dispatch off esp_http_client events) ---- */
 
-#define STREAM_LINE_CAP 8192
+#define STREAM_LINE_CAP 4096
 
 typedef struct {
     char line[STREAM_LINE_CAP];
@@ -170,8 +170,8 @@ static esp_http_client_handle_t client_acquire(const char *url, int timeout_ms, 
         .method = HTTP_METHOD_POST,
         .event_handler = unified_evh,
         .timeout_ms = timeout_ms,
-        .buffer_size = 4096,
-        .buffer_size_tx = 2048,
+        .buffer_size = 2048,
+        .buffer_size_tx = 1024,
         .keep_alive_enable = true,
         .keep_alive_idle = 10,
         .keep_alive_interval = 5,
@@ -316,7 +316,7 @@ static int http_get(const char *url, const char *auth_bearer,
         .event_handler = unified_evh,
         .user_data = &ctx,
         .timeout_ms = 60000,
-        .buffer_size = 4096,
+        .buffer_size = 2048,
 #if CONFIG_HL_TLS_INSECURE
         .crt_bundle_attach = NULL,
         .skip_cert_common_name_check = true,

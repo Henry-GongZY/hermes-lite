@@ -52,7 +52,7 @@
 #define DEFAULT_SESSION "default"
 #define SKILLS_DIR SPIFFS_BASE "/skills"
 
-static char s_reply[4096];
+static char s_reply[2048];
 
 /* ---------------- sessions ---------------- */
 
@@ -988,11 +988,11 @@ void app_main(void)
          * must stay valid for the agent's lifetime (static s_session_path) */
         .history_path = session_path(DEFAULT_SESSION),
         .max_ctx_chars = 8000,
-        .buf_req = 24576,
-        .buf_resp = 24576,
-        .buf_arena = 24576,
+        .buf_req = 16384,
+        .buf_resp = 16384,
+        .buf_arena = 16384,
         .buf_hist = 8192,
-        .buf_skill = 8192,
+        .buf_skill = 4096,
     };
 
     /* runtime overrides (serial-provisioned, persisted in NVS) */
