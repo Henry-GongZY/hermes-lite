@@ -97,12 +97,17 @@ typedef struct hl_config {
 
 typedef int (*hl_tool_fn)(void *ud, const char *args_json, char *out, size_t out_cap);
 
+#define HL_RISK_READ      0
+#define HL_RISK_WRITE     1
+#define HL_RISK_DANGEROUS 2
+
 typedef struct hl_tool {
     const char *name;
     const char *description;
     const char *parameters_json; /* JSON Schema, embedded verbatim; NULL = {} */
     hl_tool_fn  fn;
     void       *ud;
+    int         risk;            /* HL_RISK_READ (0, default) / WRITE / DANGEROUS */
 } hl_tool_t;
 
 typedef struct hl_agent hl_agent_t;

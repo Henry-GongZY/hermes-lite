@@ -72,12 +72,14 @@ idf.py build && idf.py -p /dev/cu.usbserial-0001 flash
 ```
 
 Serial REPL (115200): `wifi <ssid> <pass>`, `key <api-key>`, `url <endpoint>`,
-`model <name>` (all persisted to NVS), `sync [base-url]`, `skills`, `sessions`,
-`session <name>`, `reload` (keep history), `reset` (wipe current session),
-`free`, anything else → the agent. Built-in tools: `gpio_write`, `gpio_read`,
-`adc_read` (ADC1 ch0-7 = GPIO32-39), `pwm_write`, `i2c_scan` (SDA=21, SCL=22),
-`file_read`, `file_write` (`/spiffs/`), `sys_info`. Replies stream
-token-by-token over the serial console.
+`model <name>`, `guard [normal|ro]`, `patrol [sec [prompt]]`,
+`watch [pin|off [prompt]]`, `mqtt [uri|off [prefix]]`, `http` (LAN `/status`,
+`/chat`, `/reset`), `sync [base-url]`, `skills`, `sessions`, `session <name>`,
+`reload` (keep history), `reset` (wipe current session), `free`, anything else
+→ the agent. Built-in tools: `gpio_write`, `gpio_read`, `adc_read`
+(ADC1 ch0-7 = GPIO32-39), `pwm_write`, `i2c_scan`, `i2c_read`, `i2c_write`
+(SDA=21, SCL=22), `sleep_ms`, `file_read`, `file_write` (`/spiffs/`),
+`sys_info`. Replies stream token-by-token over the serial console.
 
 ## Zephyr (Tier 2)
 

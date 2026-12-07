@@ -7,6 +7,8 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/event_groups.h"
+#include "freertos/semphr.h"
+#include "freertos/queue.h"
 #include "nvs_flash.h"
 #include "nvs.h"
 #include "esp_wifi.h"
@@ -15,6 +17,8 @@
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "esp_spiffs.h"
+#include "esp_http_server.h"
+#include "mqtt_client.h"
 #include "driver/gpio.h"
 #include "driver/adc.h"
 #include "driver/ledc.h"
@@ -29,6 +33,11 @@
  *   key <api-key>            override API key (persisted in NVS)
  *   url <endpoint>           override endpoint URL (persisted in NVS)
  *   model <name>             override model name (persisted in NVS)
+ *   guard [normal|ro]        tool safety policy (ro blocks write/output tools)
+ *   patrol [sec [prompt]]    autonomous periodic check (0 = off, >=10s = on)
+ *   watch [pin|off [prompt]] GPIO edge interrupt wakeup trigger
+ *   mqtt [uri|off [prefix]]  MQTT remote channel (<prefix>/in, /out, /event)
+ *   http                     show LAN HTTP API endpoints (/status, /chat, /reset)
  *   sync [base-url]          OTA skill sync from <base-url>/index.json
  *   skills                   list skill files on SPIFFS
  *   sessions                 list session history files
@@ -339,28 +348,35 @@ static int tool_pwm_write(void *ud, const char *args, char *out, size_t cap)
     return 0;
 }
 
+static int i2c_ensure_init(char *out, size_t cap)
+{
+    /* lazy one-time bus init on the common devkit pins (SDA=21, SCL=22) */
+    static int bus_ready;
+    if (bus_ready)
+        return 0;
+    i2c_config_t conf = {
+        .mode = I2C_MODE_MASTER,
+        .sda_io_num = 21,
+        .scl_io_num = 22,
+        .sda_pullup_en = true,
+        .scl_pullup_en = true,
+        .master.clk_speed = 100000,
+    };
+    if (i2c_param_config(I2C_NUM_0, &conf) != ESP_OK ||
+        i2c_driver_install(I2C_NUM_0, I2C_MODE_MASTER, 0, 0, 0) != ESP_OK) {
+        snprintf(out, cap, "error: i2c init failed (SDA=21, SCL=22)");
+        return -1;
+    }
+    bus_ready = 1;
+    return 0;
+}
+
 static int tool_i2c_scan(void *ud, const char *args, char *out, size_t cap)
 {
     (void)ud;
     (void)args;
-    /* lazy one-time bus init on the common devkit pins (SDA=21, SCL=22) */
-    static int bus_ready;
-    if (!bus_ready) {
-        i2c_config_t conf = {
-            .mode = I2C_MODE_MASTER,
-            .sda_io_num = 21,
-            .scl_io_num = 22,
-            .sda_pullup_en = true,
-            .scl_pullup_en = true,
-            .master.clk_speed = 100000,
-        };
-        if (i2c_param_config(I2C_NUM_0, &conf) != ESP_OK ||
-            i2c_driver_install(I2C_NUM_0, I2C_MODE_MASTER, 0, 0, 0) != ESP_OK) {
-            snprintf(out, cap, "error: i2c init failed (SDA=21, SCL=22)");
-            return 1;
-        }
-        bus_ready = 1;
-    }
+    if (i2c_ensure_init(out, cap) != 0)
+        return 1;
     int n_found = 0, off = 0;
     for (uint8_t addr = 0x03; addr <= 0x77; addr++) {
         /* 1-byte probe: an ACK of the address means a device responded */
@@ -379,6 +395,101 @@ static int tool_i2c_scan(void *ud, const char *args, char *out, size_t cap)
     }
     if (n_found == 0)
         snprintf(out, cap, "no I2C devices found (SDA=21, SCL=22)");
+    return 0;
+}
+
+static int tool_i2c_read(void *ud, const char *args, char *out, size_t cap)
+{
+    (void)ud;
+    if (i2c_ensure_init(out, cap) != 0)
+        return 1;
+    char arena[512];
+    jval_t *v = hl_json_parse(arena, sizeof arena, args && *args ? args : "{}", NULL);
+    jval_t *addr_v = jnum(v, "addr");
+    jval_t *reg_v = jnum(v, "reg");
+    jval_t *len_v = jnum(v, "len");
+    if (!addr_v || addr_v->num < 0x03 || addr_v->num > 0x77) {
+        snprintf(out, cap, "error: need addr (3..119)");
+        return 1;
+    }
+    int n = len_v ? (int)len_v->num : 1;
+    if (n < 1 || n > 32) {
+        snprintf(out, cap, "error: len must be 1..32");
+        return 1;
+    }
+    uint8_t buf[32];
+    uint8_t addr = (uint8_t)addr_v->num;
+    esp_err_t r;
+    if (reg_v) {
+        uint8_t reg = (uint8_t)reg_v->num;
+        r = i2c_master_write_read_device(I2C_NUM_0, addr, &reg, 1, buf, (size_t)n,
+                                         pdMS_TO_TICKS(200));
+    } else {
+        r = i2c_master_read_from_device(I2C_NUM_0, addr, buf, (size_t)n,
+                                        pdMS_TO_TICKS(200));
+    }
+    if (r != ESP_OK) {
+        snprintf(out, cap, "error: i2c read 0x%02X failed (%s)", addr, esp_err_to_name(r));
+        return 1;
+    }
+    int off = snprintf(out, cap, "i2c 0x%02X:", addr);
+    for (int i = 0; i < n && (size_t)off + 4 < cap; i++)
+        off += snprintf(out + off, cap - (size_t)off, " %02X", buf[i]);
+    return 0;
+}
+
+static int tool_i2c_write(void *ud, const char *args, char *out, size_t cap)
+{
+    (void)ud;
+    if (i2c_ensure_init(out, cap) != 0)
+        return 1;
+    char arena[768];
+    jval_t *v = hl_json_parse(arena, sizeof arena, args && *args ? args : "{}", NULL);
+    jval_t *addr_v = jnum(v, "addr");
+    jval_t *data_v = v ? hl_jobj_get(v, "data") : NULL;
+    if (!addr_v || addr_v->num < 0x03 || addr_v->num > 0x77 ||
+        !data_v || data_v->type != J_ARR) {
+        snprintf(out, cap, "error: need addr (3..119) and data (byte array, max 32)");
+        return 1;
+    }
+    int n = hl_jarr_len(data_v);
+    if (n < 1 || n > 32) {
+        snprintf(out, cap, "error: data length must be 1..32");
+        return 1;
+    }
+    uint8_t buf[32];
+    for (int i = 0; i < n; i++) {
+        jval_t *b = hl_jarr_get(data_v, i);
+        if (!b || b->type != J_NUM || b->num < 0 || b->num > 255) {
+            snprintf(out, cap, "error: data[%d] must be 0..255", i);
+            return 1;
+        }
+        buf[i] = (uint8_t)b->num;
+    }
+    uint8_t addr = (uint8_t)addr_v->num;
+    esp_err_t r = i2c_master_write_to_device(I2C_NUM_0, addr, buf, (size_t)n,
+                                             pdMS_TO_TICKS(200));
+    if (r != ESP_OK) {
+        snprintf(out, cap, "error: i2c write 0x%02X failed (%s)", addr, esp_err_to_name(r));
+        return 1;
+    }
+    snprintf(out, cap, "ok: wrote %d byte(s) to i2c 0x%02X", n, addr);
+    return 0;
+}
+
+static int tool_sleep_ms(void *ud, const char *args, char *out, size_t cap)
+{
+    (void)ud;
+    char arena[256];
+    jval_t *v = hl_json_parse(arena, sizeof arena, args && *args ? args : "{}", NULL);
+    jval_t *ms_v = jnum(v, "ms");
+    if (!ms_v || ms_v->num < 10 || ms_v->num > 5000) {
+        snprintf(out, cap, "error: need ms (10..5000)");
+        return 1;
+    }
+    int ms = (int)ms_v->num;
+    vTaskDelay(pdMS_TO_TICKS(ms));
+    snprintf(out, cap, "ok: slept %d ms", ms);
     return 0;
 }
 
@@ -471,6 +582,338 @@ static int tool_sys_info(void *ud, const char *args, char *out, size_t cap)
              (unsigned long)free_heap, (unsigned long)min_heap, up,
              esp_get_idf_version(), rssi);
     return 0;
+}
+
+/* ---------------- safety guard hook ---------------- */
+
+static int s_guard_mode; /* 0 = normal, 1 = read-only (blocks HL_RISK_WRITE+) */
+
+typedef struct {
+    const hl_tool_t *tools;
+    size_t n_tools;
+} guard_ctx_t;
+
+static int guard_on_tool_start(void *ud, const char *name, const char *args_json)
+{
+    (void)args_json;
+    const guard_ctx_t *g = ud;
+    if (!s_guard_mode || !g)
+        return 0;
+    for (size_t i = 0; i < g->n_tools; i++) {
+        if (!strcmp(g->tools[i].name, name))
+            return g->tools[i].risk >= HL_RISK_WRITE ? 1 : 0;
+    }
+    return 0;
+}
+
+/* ---------------- agent lock, event worker, GPIO watch & MQTT ----------- */
+
+static hl_agent_t *s_agent;
+static SemaphoreHandle_t s_agent_mtx;
+static int s_patrol_sec;
+static char s_patrol_prompt[256] =
+    "Check sys_info and i2c_scan; report any anomalies in 1-2 short lines.";
+static char s_last_patrol[512] = "(none)";
+static char s_last_event[256] = "(none)";
+static httpd_handle_t s_httpd;
+
+typedef enum {
+    EVT_GPIO = 1,
+    EVT_MQTT_MSG = 2,
+} hl_evt_type_t;
+
+typedef struct {
+    hl_evt_type_t type;
+    int pin;
+    int level;
+    char prompt[256];
+} hl_evt_t;
+
+static QueueHandle_t s_evt_queue;
+
+/* ---- MQTT remote channel ---- */
+static esp_mqtt_client_handle_t s_mqtt;
+static int s_mqtt_connected;
+static char s_mqtt_uri[160];
+static char s_mqtt_prefix[64] = "hermes-lite";
+
+static void mqtt_publish(const char *suffix, const char *payload)
+{
+    if (!s_mqtt || !s_mqtt_connected || !payload)
+        return;
+    char topic[128];
+    snprintf(topic, sizeof topic, "%s/%s", s_mqtt_prefix, suffix);
+    esp_mqtt_client_publish(s_mqtt, topic, payload, 0, 0, 0);
+}
+
+static void mqtt_event_handler(void *arg, esp_event_base_t base, int32_t event_id,
+                               void *event_data)
+{
+    (void)arg;
+    (void)base;
+    esp_mqtt_event_handle_t e = event_data;
+    if (event_id == MQTT_EVENT_CONNECTED) {
+        s_mqtt_connected = 1;
+        char topic[128];
+        snprintf(topic, sizeof topic, "%s/in", s_mqtt_prefix);
+        esp_mqtt_client_subscribe(s_mqtt, topic, 0);
+        printf("[mqtt] connected; subscribed %s\n", topic);
+    } else if (event_id == MQTT_EVENT_DISCONNECTED) {
+        s_mqtt_connected = 0;
+    } else if (event_id == MQTT_EVENT_DATA && e->data_len > 0 && s_evt_queue) {
+        hl_evt_t ev = { .type = EVT_MQTT_MSG };
+        int n = e->data_len < (int)sizeof(ev.prompt) - 1 ? e->data_len
+                                                         : (int)sizeof(ev.prompt) - 1;
+        memcpy(ev.prompt, e->data, (size_t)n);
+        ev.prompt[n] = 0;
+        xQueueSend(s_evt_queue, &ev, 0);
+    }
+}
+
+static void mqtt_stop(void)
+{
+    if (s_mqtt) {
+        esp_mqtt_client_stop(s_mqtt);
+        esp_mqtt_client_destroy(s_mqtt);
+        s_mqtt = NULL;
+    }
+    s_mqtt_connected = 0;
+}
+
+static void mqtt_start_cfg(void)
+{
+    mqtt_stop();
+    if (!s_mqtt_uri[0])
+        return;
+    esp_mqtt_client_config_t mc = {
+        .broker.address.uri = s_mqtt_uri,
+    };
+    s_mqtt = esp_mqtt_client_init(&mc);
+    if (!s_mqtt) {
+        printf("[mqtt] init failed\n");
+        return;
+    }
+    esp_mqtt_client_register_event(s_mqtt, ESP_EVENT_ANY_ID, mqtt_event_handler, NULL);
+    esp_mqtt_client_start(s_mqtt);
+}
+
+/* ---- GPIO interrupt watch trigger ---- */
+static int s_watch_pin = -1;
+static char s_watch_prompt[256] =
+    "Hardware event triggered on watched GPIO. Inspect gpio_read/sys_info and report briefly.";
+static int64_t s_last_isr_ms;
+
+static void IRAM_ATTR watch_isr(void *arg)
+{
+    int pin = (int)(intptr_t)arg;
+    int64_t now = esp_timer_get_time() / 1000LL;
+    if (now - s_last_isr_ms < 3000)
+        return;
+    s_last_isr_ms = now;
+    if (!s_evt_queue)
+        return;
+    hl_evt_t ev = {
+        .type = EVT_GPIO,
+        .pin = pin,
+        .level = gpio_get_level(pin),
+    };
+    BaseType_t hpw = pdFALSE;
+    xQueueSendFromISR(s_evt_queue, &ev, &hpw);
+    if (hpw)
+        portYIELD_FROM_ISR();
+}
+
+static int configure_watch_gpio(int pin, char *err, size_t err_cap)
+{
+    if (s_watch_pin >= 0) {
+        gpio_isr_handler_remove((gpio_num_t)s_watch_pin);
+        gpio_intr_disable((gpio_num_t)s_watch_pin);
+        s_watch_pin = -1;
+    }
+    if (pin < 0)
+        return 0;
+    if (!gpio_pin_usable(pin, 0, err, err_cap))
+        return -1;
+    esp_err_t ir = gpio_install_isr_service(0);
+    if (ir != ESP_OK && ir != ESP_ERR_INVALID_STATE) {
+        snprintf(err, err_cap, "error: isr service (%s)", esp_err_to_name(ir));
+        return -1;
+    }
+    gpio_config_t gc = {
+        .pin_bit_mask = 1ULL << pin,
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .intr_type = GPIO_INTR_ANYEDGE,
+    };
+    gpio_config(&gc);
+    gpio_isr_handler_add((gpio_num_t)pin, watch_isr, (void *)(intptr_t)pin);
+    s_watch_pin = pin;
+    return 0;
+}
+
+/* ---- unified background worker (patrol + GPIO events + MQTT) ---- */
+static void agent_worker_task(void *arg)
+{
+    (void)arg;
+    int elapsed = 0;
+    hl_evt_t ev;
+    for (;;) {
+        if (xQueueReceive(s_evt_queue, &ev, pdMS_TO_TICKS(1000)) == pdTRUE) {
+            if (!s_agent || !(xEventGroupGetBits(s_wifi_events) & WIFI_CONNECTED_BIT))
+                continue;
+            char prompt_buf[320];
+            if (ev.type == EVT_GPIO) {
+                snprintf(prompt_buf, sizeof prompt_buf,
+                         "[GPIO%d edge -> level=%d] %s", ev.pin, ev.level, s_watch_prompt);
+            } else {
+                strlcpy(prompt_buf, ev.prompt, sizeof prompt_buf);
+            }
+            if (xSemaphoreTake(s_agent_mtx, pdMS_TO_TICKS(10000)) != pdTRUE)
+                continue;
+            int r = hl_agent_chat_stream(s_agent, prompt_buf, NULL, NULL,
+                                         s_reply, sizeof s_reply);
+            const char *msg = r == 0 ? s_reply : (s_reply[0] ? s_reply : "agent error");
+            if (ev.type == EVT_GPIO) {
+                strlcpy(s_last_event, msg, sizeof s_last_event);
+                printf("\n[watch GPIO%d] %s\n", ev.pin, s_last_event);
+                mqtt_publish("event", s_last_event);
+            } else {
+                printf("\n[mqtt] %s\n", msg);
+                mqtt_publish("out", msg);
+            }
+            xSemaphoreGive(s_agent_mtx);
+            continue;
+        }
+
+        int interval = s_patrol_sec;
+        if (interval <= 0 || !s_agent) {
+            elapsed = 0;
+            continue;
+        }
+        elapsed++;
+        if (elapsed < interval)
+            continue;
+        elapsed = 0;
+        if (!(xEventGroupGetBits(s_wifi_events) & WIFI_CONNECTED_BIT))
+            continue;
+        if (xSemaphoreTake(s_agent_mtx, pdMS_TO_TICKS(5000)) != pdTRUE)
+            continue;
+        int r = hl_agent_chat_stream(s_agent, s_patrol_prompt, NULL, NULL,
+                                     s_reply, sizeof s_reply);
+        strlcpy(s_last_patrol,
+                r == 0 ? s_reply : (s_reply[0] ? s_reply : "patrol error"),
+                sizeof s_last_patrol);
+        xSemaphoreGive(s_agent_mtx);
+        printf("\n[patrol] %s\n", s_last_patrol);
+        mqtt_publish("event", s_last_patrol);
+    }
+}
+
+static esp_err_t http_status_handler(httpd_req_t *req)
+{
+    uint32_t free_heap = heap_caps_get_free_size(MALLOC_CAP_8BIT);
+    uint32_t min_heap = esp_get_minimum_free_heap_size();
+    long up = (long)(esp_timer_get_time() / 1000000LL);
+    int rssi = 0;
+    wifi_ap_record_t ap;
+    if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK)
+        rssi = ap.rssi;
+
+    char buf[1280];
+    sbuf_t sb;
+    hl_sb_init(&sb, buf, sizeof buf);
+    hl_sb_printf(&sb,
+                 "{\"free_heap\":%lu,\"min_free\":%lu,\"uptime_s\":%ld,"
+                 "\"wifi_rssi\":%d,\"guard\":\"%s\",\"patrol_sec\":%d,"
+                 "\"watch_pin\":%d,\"mqtt\":%s,\"last_patrol\":",
+                 (unsigned long)free_heap, (unsigned long)min_heap, up, rssi,
+                 s_guard_mode ? "ro" : "normal", s_patrol_sec, s_watch_pin,
+                 s_mqtt_connected ? "true" : "false");
+    hl_sb_json_str(&sb, s_last_patrol);
+    hl_sb_puts(&sb, ",\"last_event\":");
+    hl_sb_json_str(&sb, s_last_event);
+    hl_sb_putc(&sb, '}');
+
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_send(req, sb.buf, (ssize_t)sb.len);
+}
+
+static esp_err_t http_chat_handler(httpd_req_t *req)
+{
+    if (!s_agent)
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "no agent");
+    int total = req->content_len;
+    if (total <= 0 || total >= 1024)
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "body must be 1..1023 bytes");
+    static char body[1024];
+    int got = 0;
+    while (got < total) {
+        int r = httpd_req_recv(req, body + got, (size_t)(total - got));
+        if (r <= 0)
+            return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "recv failed");
+        got += r;
+    }
+    body[got] = 0;
+
+    const char *prompt = body;
+    static char arena[1536];
+    if (body[0] == '{') {
+        jval_t *v = hl_json_parse(arena, sizeof arena, body, NULL);
+        jval_t *p = v ? hl_jobj_get(v, "prompt") : NULL;
+        if (p && p->type == J_STR && p->str[0])
+            prompt = p->str;
+    }
+
+    if (xSemaphoreTake(s_agent_mtx, pdMS_TO_TICKS(10000)) != pdTRUE)
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "agent busy");
+    int rc = hl_agent_chat_stream(s_agent, prompt, NULL, NULL, s_reply, sizeof s_reply);
+    static char resp_copy[1024];
+    strlcpy(resp_copy,
+            s_reply[0] ? s_reply : (rc == 0 ? "" : "agent error"),
+            sizeof resp_copy);
+    xSemaphoreGive(s_agent_mtx);
+
+    httpd_resp_set_type(req, "text/plain; charset=utf-8");
+    if (rc != 0)
+        httpd_resp_set_status(req, "500 Internal Server Error");
+    return httpd_resp_sendstr(req, resp_copy);
+}
+
+static esp_err_t http_reset_handler(httpd_req_t *req)
+{
+    if (!s_agent)
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "no agent");
+    if (xSemaphoreTake(s_agent_mtx, pdMS_TO_TICKS(5000)) != pdTRUE)
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "agent busy");
+    int rc = hl_agent_reset(s_agent);
+    xSemaphoreGive(s_agent_mtx);
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, rc == 0 ? "{\"ok\":true}" : "{\"ok\":false}");
+}
+
+static void start_http_server(void)
+{
+    if (s_httpd)
+        return;
+    httpd_config_t config = HTTPD_DEFAULT_CONFIG();
+    config.stack_size = 10240;
+    if (httpd_start(&s_httpd, &config) != ESP_OK) {
+        printf("[app] http server start failed\n");
+        return;
+    }
+    static const httpd_uri_t u_status = {
+        .uri = "/status", .method = HTTP_GET, .handler = http_status_handler
+    };
+    static const httpd_uri_t u_chat = {
+        .uri = "/chat", .method = HTTP_POST, .handler = http_chat_handler
+    };
+    static const httpd_uri_t u_reset = {
+        .uri = "/reset", .method = HTTP_POST, .handler = http_reset_handler
+    };
+    httpd_register_uri_handler(s_httpd, &u_status);
+    httpd_register_uri_handler(s_httpd, &u_chat);
+    httpd_register_uri_handler(s_httpd, &u_reset);
+    printf("[app] http server ready (/status, /chat, /reset)\n");
 }
 
 /* ---------------- app ---------------- */
@@ -571,59 +1014,132 @@ void app_main(void)
           .parameters_json =
               "{\"type\":\"object\",\"properties\":{\"pin\":{\"type\":\"integer\"},"
               "\"level\":{\"type\":\"integer\"}},\"required\":[\"pin\",\"level\"]}",
-          .fn = tool_gpio_write },
+          .fn = tool_gpio_write,
+          .risk = HL_RISK_WRITE },
         { .name = "gpio_read",
           .description = "Read a GPIO as input (pull-up enabled). Args: pin (0-39, not 6-17).",
           .parameters_json =
               "{\"type\":\"object\",\"properties\":{\"pin\":{\"type\":\"integer\"}},"
               "\"required\":[\"pin\"]}",
-          .fn = tool_gpio_read },
+          .fn = tool_gpio_read,
+          .risk = HL_RISK_READ },
         { .name = "adc_read",
           .description = "Read ADC1 channel 0-7 (GPIO32-39), 12-bit with 11dB atten.",
           .parameters_json =
               "{\"type\":\"object\",\"properties\":{\"channel\":{\"type\":\"integer\"}},"
               "\"required\":[\"channel\"]}",
-          .fn = tool_adc_read },
+          .fn = tool_adc_read,
+          .risk = HL_RISK_READ },
         { .name = "sys_info",
           .description = "Device status: free heap, minimum heap, uptime, IDF version, wifi RSSI.",
           .parameters_json = "{\"type\":\"object\",\"properties\":{}}",
-          .fn = tool_sys_info },
+          .fn = tool_sys_info,
+          .risk = HL_RISK_READ },
         { .name = "pwm_write",
           .description = "Write a PWM duty cycle to a pin via LEDC timer0/channel0 "
                          "(5 kHz, 10-bit). Args: pin (0-33, not 6-17; 34-39 input-only), duty (0-1023).",
           .parameters_json =
               "{\"type\":\"object\",\"properties\":{\"pin\":{\"type\":\"integer\"},"
               "\"duty\":{\"type\":\"integer\"}},\"required\":[\"pin\",\"duty\"]}",
-          .fn = tool_pwm_write },
+          .fn = tool_pwm_write,
+          .risk = HL_RISK_WRITE },
         { .name = "i2c_scan",
           .description = "Scan the I2C bus (SDA=21, SCL=22) and list found device addresses.",
           .parameters_json = "{\"type\":\"object\",\"properties\":{}}",
-          .fn = tool_i2c_scan },
+          .fn = tool_i2c_scan,
+          .risk = HL_RISK_READ },
+        { .name = "i2c_read",
+          .description = "Read 1-32 bytes from an I2C device (SDA=21, SCL=22). "
+                         "Args: addr (3-119), optional reg (0-255), optional len (1-32).",
+          .parameters_json =
+              "{\"type\":\"object\",\"properties\":{\"addr\":{\"type\":\"integer\"},"
+              "\"reg\":{\"type\":\"integer\"},\"len\":{\"type\":\"integer\"}},"
+              "\"required\":[\"addr\"]}",
+          .fn = tool_i2c_read,
+          .risk = HL_RISK_READ },
+        { .name = "i2c_write",
+          .description = "Write 1-32 bytes to an I2C device (SDA=21, SCL=22). "
+                         "Args: addr (3-119), data (array of ints 0-255).",
+          .parameters_json =
+              "{\"type\":\"object\",\"properties\":{\"addr\":{\"type\":\"integer\"},"
+              "\"data\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}}},"
+              "\"required\":[\"addr\",\"data\"]}",
+          .fn = tool_i2c_write,
+          .risk = HL_RISK_WRITE },
+        { .name = "sleep_ms",
+          .description = "Pause execution for 10-5000 ms (useful between GPIO/sensor steps).",
+          .parameters_json =
+              "{\"type\":\"object\",\"properties\":{\"ms\":{\"type\":\"integer\"}},"
+              "\"required\":[\"ms\"]}",
+          .fn = tool_sleep_ms,
+          .risk = HL_RISK_READ },
         { .name = "file_read",
           .description = "Read a text file from SPIFFS (max 2 KB). Args: path (under /spiffs/).",
           .parameters_json =
               "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},"
               "\"required\":[\"path\"]}",
-          .fn = tool_file_read },
+          .fn = tool_file_read,
+          .risk = HL_RISK_READ },
         { .name = "file_write",
           .description = "Write text to a file on SPIFFS (max 2 KB, overwrites). "
                          "Args: path (under /spiffs/), content.",
           .parameters_json =
               "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},"
               "\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}",
-          .fn = tool_file_write },
+          .fn = tool_file_write,
+          .risk = HL_RISK_WRITE },
     };
+    const size_t n_tools = sizeof tools / sizeof tools[0];
+    static guard_ctx_t s_guard_ctx;
+    s_guard_ctx.tools = tools;
+    s_guard_ctx.n_tools = n_tools;
+    static const hl_hooks_t s_hooks = {
+        .on_tool_start = guard_on_tool_start,
+        .ud = &s_guard_ctx,
+    };
+    cfg.hooks = &s_hooks;
+    {
+        char gbuf[16];
+        if (cfg_load_str("guard", gbuf, sizeof gbuf) == 0 && !strcmp(gbuf, "ro"))
+            s_guard_mode = 1;
+    }
 
-    hl_agent_t *agent = hl_agent_new(&cfg, hl_platform_esp32(), tools, 8);
+    hl_agent_t *agent = hl_agent_new(&cfg, hl_platform_esp32(), tools, n_tools);
     if (!agent) {
         printf("[app] agent init failed (heap too low?) free=%lu\n",
                (unsigned long)heap_caps_get_free_size(MALLOC_CAP_8BIT));
         return;
     }
+    s_agent = agent;
+    s_agent_mtx = xSemaphoreCreateMutex();
+    s_evt_queue = xQueueCreate(8, sizeof(hl_evt_t));
+    {
+        char pbuf[16];
+        if (cfg_load_str("patrol_s", pbuf, sizeof pbuf) == 0)
+            s_patrol_sec = atoi(pbuf);
+        cfg_load_str("patrol_p", s_patrol_prompt, sizeof s_patrol_prompt);
+        if (cfg_load_str("watch_pin", pbuf, sizeof pbuf) == 0) {
+            int wp = atoi(pbuf);
+            if (wp >= 0) {
+                char werr[96];
+                if (configure_watch_gpio(wp, werr, sizeof werr) == 0)
+                    printf("[app] watch GPIO%d armed\n", wp);
+            }
+        }
+        cfg_load_str("watch_p", s_watch_prompt, sizeof s_watch_prompt);
+        cfg_load_str("mqtt_uri", s_mqtt_uri, sizeof s_mqtt_uri);
+        cfg_load_str("mqtt_pfx", s_mqtt_prefix, sizeof s_mqtt_prefix);
+    }
+    xTaskCreate(agent_worker_task, "worker", 8192, NULL, 4, NULL);
+    start_http_server();
+    if (s_mqtt_uri[0])
+        mqtt_start_cfg();
 
     printf("commands: 'wifi <ssid> <pass>' | 'key <api-key>' | 'url <endpoint>' | "
-           "'model <name>' | 'sync [url]' | 'skills' | 'sessions' | "
-           "'session <name>' | 'reload' | 'reset' | 'free'\n");
+           "'model <name>' | 'guard [normal|ro]' | 'patrol [sec [prompt]]' | "
+           "'watch [pin|off [prompt]]' | 'mqtt [uri|off [prefix]]' | 'http' | "
+           "'sync [url]' | 'skills' | 'sessions' | 'session <name>' | "
+           "'reload' | 'reset' | 'free'\n");
     char line[512];
     for (;;) {
         printf("\nhermes> ");
@@ -659,7 +1175,9 @@ void app_main(void)
             static char masked[32];
             mask_secret(key, masked, sizeof masked);
             cfg.api_key = s_key;
+            xSemaphoreTake(s_agent_mtx, portMAX_DELAY);
             hl_agent_set_config(agent, &cfg);
+            xSemaphoreGive(s_agent_mtx);
             printf("[app] api key set (%s) and applied\n", masked);
         } else if (!strncmp(line, "url ", 4)) {
             static char s_url[512];
@@ -669,7 +1187,9 @@ void app_main(void)
             cfg_save_str("apiurl", u);
             snprintf(s_url, sizeof s_url, "%s", u);
             cfg.api_url = s_url;
+            xSemaphoreTake(s_agent_mtx, portMAX_DELAY);
             hl_agent_set_config(agent, &cfg);
+            xSemaphoreGive(s_agent_mtx);
             printf("[app] endpoint set and applied: %s\n", u);
         } else if (!strncmp(line, "model ", 6)) {
             static char s_model[512];
@@ -679,8 +1199,124 @@ void app_main(void)
             cfg_save_str("model", m);
             snprintf(s_model, sizeof s_model, "%s", m);
             cfg.model = s_model;
+            xSemaphoreTake(s_agent_mtx, portMAX_DELAY);
             hl_agent_set_config(agent, &cfg);
+            xSemaphoreGive(s_agent_mtx);
             printf("[app] model set and applied: %s\n", m);
+        } else if (!strcmp(line, "guard")) {
+            printf("[app] guard=%s\n", s_guard_mode ? "ro" : "normal");
+        } else if (!strncmp(line, "guard ", 6)) {
+            const char *m = line + 6;
+            while (*m == ' ')
+                m++;
+            if (!strcmp(m, "ro")) {
+                s_guard_mode = 1;
+                cfg_save_str("guard", "ro");
+                printf("[app] guard=ro (write tools blocked)\n");
+            } else if (!strcmp(m, "normal")) {
+                s_guard_mode = 0;
+                cfg_save_str("guard", "normal");
+                printf("[app] guard=normal\n");
+            } else {
+                printf("usage: guard [normal|ro]\n");
+            }
+        } else if (!strcmp(line, "patrol")) {
+            printf("[app] patrol_sec=%d prompt='%s'\n[app] last_patrol=%s\n",
+                   s_patrol_sec, s_patrol_prompt, s_last_patrol);
+        } else if (!strncmp(line, "patrol ", 7)) {
+            char *p = line + 7;
+            while (*p == ' ')
+                p++;
+            int sec = atoi(p);
+            if (sec > 0 && sec < 10) {
+                printf("usage: patrol <0 or >=10> [prompt]\n");
+            } else {
+                s_patrol_sec = sec;
+                char sbuf_n[16];
+                snprintf(sbuf_n, sizeof sbuf_n, "%d", sec);
+                cfg_save_str("patrol_s", sbuf_n);
+                char *sp = strchr(p, ' ');
+                if (sp) {
+                    while (*sp == ' ')
+                        sp++;
+                    if (*sp) {
+                        snprintf(s_patrol_prompt, sizeof s_patrol_prompt, "%s", sp);
+                        cfg_save_str("patrol_p", s_patrol_prompt);
+                    }
+                }
+                printf("[app] patrol=%ds (%s)\n", s_patrol_sec,
+                       s_patrol_sec ? s_patrol_prompt : "disabled");
+            }
+        } else if (!strcmp(line, "watch")) {
+            printf("[app] watch_pin=%d prompt='%s'\n[app] last_event=%s\n",
+                   s_watch_pin, s_watch_prompt, s_last_event);
+        } else if (!strncmp(line, "watch ", 6)) {
+            char *p = line + 6;
+            while (*p == ' ')
+                p++;
+            if (!strcmp(p, "off")) {
+                configure_watch_gpio(-1, NULL, 0);
+                cfg_save_str("watch_pin", "-1");
+                printf("[app] watch disabled\n");
+            } else {
+                int pin = atoi(p);
+                char err[96];
+                if (configure_watch_gpio(pin, err, sizeof err) != 0) {
+                    printf("[app] %s\n", err);
+                } else {
+                    char pbuf[16];
+                    snprintf(pbuf, sizeof pbuf, "%d", pin);
+                    cfg_save_str("watch_pin", pbuf);
+                    char *sp = strchr(p, ' ');
+                    if (sp) {
+                        while (*sp == ' ')
+                            sp++;
+                        if (*sp) {
+                            strlcpy(s_watch_prompt, sp, sizeof s_watch_prompt);
+                            cfg_save_str("watch_p", s_watch_prompt);
+                        }
+                    }
+                    printf("[app] watch GPIO%d armed (%s)\n", s_watch_pin, s_watch_prompt);
+                }
+            }
+        } else if (!strcmp(line, "mqtt")) {
+            printf("[app] mqtt uri='%s' prefix='%s' connected=%d\n",
+                   s_mqtt_uri[0] ? s_mqtt_uri : "(off)", s_mqtt_prefix,
+                   s_mqtt_connected);
+        } else if (!strncmp(line, "mqtt ", 5)) {
+            char *p = line + 5;
+            while (*p == ' ')
+                p++;
+            if (!strcmp(p, "off")) {
+                s_mqtt_uri[0] = 0;
+                cfg_save_str("mqtt_uri", "");
+                mqtt_stop();
+                printf("[app] mqtt disabled\n");
+            } else {
+                char *sp = strchr(p, ' ');
+                if (sp) {
+                    *sp = 0;
+                    sp++;
+                    while (*sp == ' ')
+                        sp++;
+                    if (*sp) {
+                        strlcpy(s_mqtt_prefix, sp, sizeof s_mqtt_prefix);
+                        cfg_save_str("mqtt_pfx", s_mqtt_prefix);
+                    }
+                }
+                strlcpy(s_mqtt_uri, p, sizeof s_mqtt_uri);
+                cfg_save_str("mqtt_uri", s_mqtt_uri);
+                mqtt_start_cfg();
+                printf("[app] mqtt connecting: %s (prefix=%s)\n",
+                       s_mqtt_uri, s_mqtt_prefix);
+            }
+        } else if (!strcmp(line, "http")) {
+            esp_netif_ip_info_t ip = { 0 };
+            esp_netif_t *netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+            if (netif && esp_netif_get_ip_info(netif, &ip) == ESP_OK && ip.ip.addr != 0)
+                printf("[app] http://" IPSTR " (/status, /chat, /reset)\n", IP2STR(&ip.ip));
+            else
+                printf("[app] http server %s (no IP yet)\n", s_httpd ? "ready" : "off");
         } else if (!strncmp(line, "sync", 4) &&
                    (line[4] == ' ' || line[4] == '\0')) {
             static char s_sync_url[512];
@@ -724,24 +1360,32 @@ void app_main(void)
             } else {
                 /* s_session_path (static) keeps the borrowed string alive */
                 cfg.history_path = session_path(name);
+                xSemaphoreTake(s_agent_mtx, portMAX_DELAY);
                 hl_agent_set_config(agent, &cfg);
+                xSemaphoreGive(s_agent_mtx);
                 printf("[app] session '%s' active (%s)\n", name, s_session_path);
             }
         } else if (!strcmp(line, "reload")) {
+            xSemaphoreTake(s_agent_mtx, portMAX_DELAY);
             hl_agent_set_config(agent, &cfg);
+            xSemaphoreGive(s_agent_mtx);
             printf("[app] agent reloaded (history preserved: %s)\n", s_session_path);
         } else if (!strcmp(line, "reset")) {
+            xSemaphoreTake(s_agent_mtx, portMAX_DELAY);
             hl_agent_reset(agent);
+            xSemaphoreGive(s_agent_mtx);
             printf("[app] history wiped (%s)\n", s_session_path);
         } else if (!strcmp(line, "free")) {
             printf("free_heap=%lu min_free=%lu\n",
                    (unsigned long)heap_caps_get_free_size(MALLOC_CAP_8BIT),
                    (unsigned long)esp_get_minimum_free_heap_size());
         } else {
+            xSemaphoreTake(s_agent_mtx, portMAX_DELAY);
             long t0 = (long)hl_platform_esp32()->time_ms();
             int r = hl_agent_chat_stream(agent, line, on_fragment, NULL, s_reply,
                                          sizeof s_reply);
             long dt = (long)hl_platform_esp32()->time_ms() - t0;
+            xSemaphoreGive(s_agent_mtx);
             if (r == 0)
                 printf("\n(%ld ms)\n", dt);
             else
