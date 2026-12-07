@@ -465,6 +465,46 @@ static void on_fragment(void *ud, const char *frag)
     fflush(stdout);
 }
 
+static void read_serial_line(char *buf, size_t cap)
+{
+    static int64_t last_submit_us;
+    size_t pos = 0;
+    for (;;) {
+        int c = getchar();
+        if (c == EOF) {
+            clearerr(stdin);
+            vTaskDelay(pdMS_TO_TICKS(20));
+            continue;
+        }
+        if (c == '\r' || c == '\n') {
+            int64_t now = esp_timer_get_time();
+            if (pos == 0 && (now - last_submit_us) < 50000)
+                continue; /* swallow second byte of CRLF (including VFS CR->LF) */
+            last_submit_us = now;
+            putchar('\n');
+            fflush(stdout);
+            buf[pos] = 0;
+            return;
+        }
+        if (c == '\b' || c == 0x7f) {
+            if (pos > 0) {
+                while (pos > 0 && ((unsigned char)buf[pos - 1] & 0xC0) == 0x80)
+                    pos--;
+                if (pos > 0)
+                    pos--;
+                fputs("\b \b", stdout);
+                fflush(stdout);
+            }
+            continue;
+        }
+        if ((unsigned char)c >= 0x20 && pos + 1 < cap) {
+            buf[pos++] = (char)c;
+            putchar(c);
+            fflush(stdout);
+        }
+    }
+}
+
 void app_main(void)
 {
     printf("\n=== Hermes-Lite ESP32 (AI-Thinker ESP32-S) ===\n");
@@ -568,20 +608,12 @@ void app_main(void)
 
     printf("ready. type 'help' for commands, or chat directly.\n");
     char line[512];
-    int need_prompt = 1;
     for (;;) {
-        if (need_prompt) {
-            printf("\nhermes> ");
-            fflush(stdout);
-            need_prompt = 0;
-        }
-        if (!fgets(line, sizeof line, stdin)) {
-            clearerr(stdin);
-            vTaskDelay(pdMS_TO_TICKS(100));
+        printf("\nhermes> ");
+        fflush(stdout);
+        read_serial_line(line, sizeof line);
+        if (!line[0])
             continue;
-        }
-        need_prompt = 1;
-        line[strcspn(line, "\r\n")] = 0;
         if (app_dispatch_cmd(line))
             continue;
 
