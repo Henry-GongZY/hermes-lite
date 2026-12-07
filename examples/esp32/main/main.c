@@ -568,13 +568,19 @@ void app_main(void)
 
     printf("ready. type 'help' for commands, or chat directly.\n");
     char line[512];
+    int need_prompt = 1;
     for (;;) {
-        printf("\nhermes> ");
-        fflush(stdout);
+        if (need_prompt) {
+            printf("\nhermes> ");
+            fflush(stdout);
+            need_prompt = 0;
+        }
         if (!fgets(line, sizeof line, stdin)) {
+            clearerr(stdin);
             vTaskDelay(pdMS_TO_TICKS(100));
             continue;
         }
+        need_prompt = 1;
         line[strcspn(line, "\r\n")] = 0;
         if (app_dispatch_cmd(line))
             continue;
