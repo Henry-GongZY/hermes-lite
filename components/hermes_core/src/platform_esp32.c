@@ -108,10 +108,15 @@ static esp_err_t unified_evh(esp_http_client_event_t *evt)
             if (s->status == 0)
                 s->status = esp_http_client_get_status_code(evt->client);
             if (s->status != 200) {
-                size_t room = s->errcap > s->errlen ? s->errcap - s->errlen : 0;
-                size_t n = (size_t)evt->data_len > room ? room : (size_t)evt->data_len;
-                memcpy(s->errbuf + s->errlen, evt->data, n);
-                s->errlen += n;
+                if (s->errbuf && s->errcap > 0) {
+                    size_t avail = s->errcap - 1 > s->errlen ? s->errcap - 1 - s->errlen : 0;
+                    size_t n = (size_t)evt->data_len > avail ? avail : (size_t)evt->data_len;
+                    if (n > 0) {
+                        memcpy(s->errbuf + s->errlen, evt->data, n);
+                        s->errlen += n;
+                    }
+                    s->errbuf[s->errlen] = 0;
+                }
             } else {
                 sctx_feed(s, evt->data, evt->data_len);
             }
@@ -262,6 +267,8 @@ static int http_post_stream(const char *url, const char *auth_bearer,
     s->ud = ud;
     s->errbuf = errbuf;
     s->errcap = errcap;
+    if (errbuf && errcap > 0)
+        errbuf[0] = 0;
 
     int reused = 0;
     esp_http_client_handle_t h = client_acquire(url, 120000, &reused);
@@ -283,6 +290,8 @@ static int http_post_stream(const char *url, const char *auth_bearer,
         s->aborted = 0;
         s->overflow = 0;
         s->errlen = 0;
+        if (errbuf && errcap > 0)
+            errbuf[0] = 0;
         ctx.got_data = 0;
         err = esp_http_client_perform(h);
     }

@@ -787,10 +787,21 @@ static void test_set_config_and_reset(void)
     CHECK(strstr(captured_req[2], "IN_S1") == NULL,
           "set_config: new session isolated");
 
+    /* Reusing the same pointer buffer (like ESP32 static s_session_path)
+     * must still detect the path change and reload the original session. */
+    snprintf(h2, sizeof h2, "%s", h1);
+    CHECK(hl_agent_set_config(a, &cfg) == 0, "set_config: switch via reused buffer ok");
+    mock_script(resp_reply("r3b"));
+    hl_agent_chat(a, "BACK_IN_S1", reply, sizeof reply);
+    CHECK(strstr(captured_req[3], "IN_S1") != NULL &&
+              strstr(captured_req[3], "IN_S2") == NULL,
+          "set_config: reused pointer reloaded s1 and dropped s2");
+
     CHECK(hl_agent_reset(a) == 0, "reset: ok");
     mock_script(resp_reply("r4"));
     hl_agent_chat(a, "AFTER_RESET", reply, sizeof reply);
-    CHECK(strstr(captured_req[3], "IN_S2") == NULL,
+    CHECK(strstr(captured_req[4], "IN_S1") == NULL &&
+              strstr(captured_req[4], "BACK_IN_S1") == NULL,
           "reset: cleared history");
     hl_agent_free(a);
 }

@@ -81,7 +81,11 @@ int app_register_cmd(const app_cmd_t *cmd)
 
 int app_dispatch_cmd(char *line)
 {
-    if (!line || !line[0])
+    if (!line)
+        return 1;
+    while (*line == ' ' || *line == '\t')
+        line++;
+    if (!line[0])
         return 1;
     char *sp = strchr(line, ' ');
     size_t nlen = sp ? (size_t)(sp - line) : strlen(line);

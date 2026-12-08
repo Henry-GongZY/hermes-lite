@@ -468,31 +468,75 @@ static void on_fragment(void *ud, const char *frag)
 static void read_serial_line(char *buf, size_t cap)
 {
     static int64_t last_submit_us;
+    static int s_pending = EOF;
     size_t pos = 0;
+    int esc = 0; /* 0=normal, 1=ESC, 2=CSI ('\x1b['), 3=SS3 ('\x1bO') */
     for (;;) {
-        int c = getchar();
+        int c;
+        if (s_pending != EOF) {
+            c = s_pending;
+            s_pending = EOF;
+        } else {
+            c = getchar();
+        }
         if (c == EOF) {
             clearerr(stdin);
             vTaskDelay(pdMS_TO_TICKS(20));
             continue;
         }
+        if (c == 0x1b) {
+            esc = 1;
+            continue;
+        }
+        if (esc) {
+            if (esc == 1) {
+                if (c == '[') { esc = 2; continue; }
+                if (c == 'O') { esc = 3; continue; }
+                esc = 0;
+                if (c != '\r' && c != '\n')
+                    continue;
+            } else if (esc == 2) {
+                if (c >= 0x40 && c <= 0x7e)
+                    esc = 0;
+                continue;
+            } else {
+                esc = 0;
+                continue;
+            }
+        }
         if (c == '\r' || c == '\n') {
             int64_t now = esp_timer_get_time();
             if (pos == 0 && (now - last_submit_us) < 50000)
-                continue; /* swallow second byte of CRLF (including VFS CR->LF) */
+                continue; /* swallow delayed second byte of CRLF */
             last_submit_us = now;
+            /* Drain the trailing LF of CRLF (or CR->LF) before returning so
+             * it doesn't sit in stdin during a multi-second LLM turn and fire
+             * a duplicate prompt afterward. */
+            vTaskDelay(pdMS_TO_TICKS(5));
+            int nxt = getchar();
+            if (nxt == EOF) {
+                clearerr(stdin);
+            } else if (nxt != '\n') {
+                s_pending = nxt;
+            }
             putchar('\n');
             fflush(stdout);
             buf[pos] = 0;
+            size_t lead = 0;
+            while (buf[lead] == ' ' || buf[lead] == '\t')
+                lead++;
+            if (lead > 0)
+                memmove(buf, buf + lead, pos - lead + 1);
             return;
         }
         if (c == '\b' || c == 0x7f) {
             if (pos > 0) {
                 while (pos > 0 && ((unsigned char)buf[pos - 1] & 0xC0) == 0x80)
                     pos--;
+                unsigned char lead = pos > 0 ? (unsigned char)buf[pos - 1] : 0;
                 if (pos > 0)
                     pos--;
-                fputs("\b \b", stdout);
+                fputs(lead >= 0xE0 ? "\b\b  \b\b" : "\b \b", stdout);
                 fflush(stdout);
             }
             continue;

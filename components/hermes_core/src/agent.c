@@ -629,6 +629,14 @@ hl_agent_t *hl_agent_new(const hl_config_t *cfg, const hl_platform_t *plat,
         return NULL;
     a->cfg = *cfg;
     a->plat = plat;
+    if (cfg->history_path) {
+        a->history_path = xstrdup(cfg->history_path);
+        if (!a->history_path) {
+            hl_agent_free(a);
+            return NULL;
+        }
+        a->cfg.history_path = a->history_path;
+    }
 
     a->req_cap = cfg->buf_req ? cfg->buf_req : 65536;
     a->resp_cap = cfg->buf_resp ? cfg->buf_resp : 65536;
@@ -696,15 +704,26 @@ int hl_agent_set_config(hl_agent_t *a, const hl_config_t *cfg)
 {
     if (!a || !cfg)
         return -1;
-    const char *old_hp = a->cfg.history_path;
+    const char *old_hp = a->history_path;
     const char *new_hp = cfg->history_path;
-    int hist_changed = (old_hp != new_hp) &&
-                       (!old_hp || !new_hp || strcmp(old_hp, new_hp) != 0);
+    int hist_changed = (!old_hp != !new_hp) ||
+                       (old_hp && new_hp && strcmp(old_hp, new_hp) != 0);
+    char *new_copy = NULL;
+    if (hist_changed && new_hp) {
+        new_copy = xstrdup(new_hp);
+        if (!new_copy)
+            return -1;
+    }
     a->cfg = *cfg;
     if (hist_changed) {
+        free(a->history_path);
+        a->history_path = new_copy;
+        a->cfg.history_path = a->history_path;
         free_messages(a);
         a->hist_size = 0;
         hl_history_load(a);
+    } else {
+        a->cfg.history_path = a->history_path;
     }
     return 0;
 }
@@ -732,5 +751,6 @@ void hl_agent_free(hl_agent_t *a)
     free(a->hist_buf);
     free(a->skill_buf);
     free(a->tool_out);
+    free(a->history_path);
     free(a);
 }

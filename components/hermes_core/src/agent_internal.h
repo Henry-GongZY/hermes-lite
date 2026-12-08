@@ -21,6 +21,7 @@ struct hl_agent {
     hl_msg_t *head, *tail;
 
     char *req, *resp, *arena, *hist_buf, *tool_out, *skill_buf;
+    char *history_path; /* owned copy so reused caller buffers still compare */
     size_t req_cap, resp_cap, arena_cap, hist_cap, tool_out_cap, skill_cap;
     size_t hist_size; /* current history file size (tracked for compaction) */
 };
